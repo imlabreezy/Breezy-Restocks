@@ -51,11 +51,13 @@ jobs:
           import urllib.robotparser
           from html.parser import HTMLParser
           from pathlib import Path
-
+          
           UA = "BreezyRestocks/2.0 (personal product availability monitor)"
           UNKNOWN = "unknown"
           NO = "unavailable"
           YES = "available"
+          REMINDER_SECONDS = 6 * 60 * 60
+          SENT_PREFIX = "sent-at:"
           SELLERS = {
               "Best Buy": {"best buy", "best buy co inc", "best buy co. inc.", "bestbuy"},
               "Target": {"target", "target corporation", "target store"},
@@ -70,12 +72,12 @@ jobs:
               "Walmart": "walmart.com", "Pokemon Center": "pokemoncenter.com",
               "Costco": "costco.com", "Sam's Club": "samsclub.com"
           }
-
+          
           def valid_url(url, domain):
               parsed = urllib.parse.urlparse(url)
               hostname = parsed.hostname or ""
               return parsed.scheme == "https" and (hostname == domain or hostname.endswith("." + domain)) and not parsed.username and not parsed.password
-
+          
           def request(url, *, payload=None, timeout=12, max_bytes=6_000_000):
               headers = {"User-Agent": UA, "Accept": "application/json,text/html,text/plain"}
               if payload is not None:
@@ -86,7 +88,7 @@ jobs:
                   if len(body) > max_bytes:
                       raise ValueError("response too large")
                   return body.decode("utf-8", errors="replace"), res.geturl()
-
+          
           @functools.lru_cache(maxsize=30)
           def robots_policy(robots_url):
               try:
@@ -100,12 +102,12 @@ jobs:
               if rp.crawl_delay(UA) is not None:
                   return False  # no scan if a delay is required; do not bypass it
               return rp
-
+          
           def may_fetch(url):
               parsed = urllib.parse.urlparse(url)
               policy = robots_policy(f"{parsed.scheme}://{parsed.netloc}/robots.txt")
               return policy if isinstance(policy, bool) else policy.can_fetch(UA, url)
-
+          
           class LDParser(HTMLParser):
               def __init__(self):
                   super().__init__(convert_charrefs=True)
@@ -126,7 +128,7 @@ jobs:
                           self.docs.append(json.loads("".join(self.parts)))
                       except (ValueError, TypeError):
                           pass
-
+          
           def walk(obj):
               if isinstance(obj, dict):
                   yield obj
@@ -135,16 +137,16 @@ jobs:
               elif isinstance(obj, list):
                   for value in obj:
                       yield from walk(value)
-
+          
           def is_type(obj, name):
               types = obj.get("@type", [])
               if isinstance(types, str):
                   types = [types]
               return isinstance(types, list) and any(str(t).rsplit("/", 1)[-1] == name for t in types)
-
+          
           def normalized(s):
               return " ".join(re.sub(r"[^a-z0-9 ]", " ", str(s).casefold().replace("é", "e")).split())
-
+          
           def product_matches(item, p):
               title = normalized(p.get("name", ""))
               if item.get("discovered"):
@@ -157,7 +159,7 @@ jobs:
                   return True
               wanted = normalized(item["name"])
               return bool(wanted) and wanted in title
-
+          
           # Discovery is deliberately bounded. Only recognized product detail routes qualify.
           PRODUCT_PATH = {
               "Target": r"/p/(?:[^?#]*/)?A-(\d+)(?:/|$)",
@@ -173,7 +175,7 @@ jobs:
                   return None
               m=re.search(PRODUCT_PATH[store],urllib.parse.urlparse(url).path,re.I)
               return m.group(1).lower() if m else None
-
+          
           def sealed_kind(text):
               text=normalized(text)
               if any(x in text for x in (" empty ", " proxy ", " replica ", " mystery ", " graded ", " digital ", " sleeves ", " single card ", " card binder ", " deck box ")):
@@ -188,7 +190,7 @@ jobs:
                   if kind in text:
                       return kind
               return None
-
+          
           def cap_for(kind,store):
               caps={"ultra premium collection":179.99,"booster display box":199.99,"booster box":199.99,
                     "elite trainer box":69.99,"booster bundle":31.99,"premium collection":69.99,
@@ -197,7 +199,7 @@ jobs:
               if kind=="elite trainer box" and store=="Pokemon Center":
                   return 79.99
               return caps[kind]
-
+          
           class CatalogParser(HTMLParser):
               def __init__(self):
                   super().__init__(convert_charrefs=True)
@@ -216,7 +218,7 @@ jobs:
                   if tag=="a" and self.current:
                       self.links.append(self.current)
                       self.current=None
-
+          
           def catalog_candidates(store,url,html,seen,max_new=3):
               parser=CatalogParser()
               parser.feed(html)
@@ -248,7 +250,7 @@ jobs:
                   candidates.append((score,item))
               candidates.sort(key=lambda x:x[0])
               return [item for _,item in candidates[:max_new]]
-
+          
           def discover(catalog,items,limit):
               store=catalog["store"]
               url=catalog["url"]
@@ -265,20 +267,20 @@ jobs:
                   return [],f"catalog HTTP {e.code}, not bypassed"
               except Exception as e:
                   return [],f"catalog unavailable ({type(e).__name__})"
-
+          
           def get_price(value):
               try:
                   n = float(value)
                   return n if 0 < n < 100000 else None
               except (ValueError, TypeError):
                   return None
-
+          
           def offer_seller(offer):
               seller = offer.get("seller") or offer.get("offeredBy")
               if isinstance(seller, dict):
                   return str(seller.get("name", "")).strip().casefold()
               return str(seller or "").strip().casefold()
-
+          
           IMAGE_HOSTS={
               "Best Buy": {"bbystatic.com","bestbuy.com"}, "Target":{"target.scene7.com","target.com"},
               "Walmart":{"walmartimages.com","walmart.com"}, "GameStop":{"gamestop.com","gamestop.ca"},
@@ -298,7 +300,7 @@ jobs:
               if any(valid_url(value,domain) for domain in IMAGE_HOSTS.get(store,set())):
                   return value
               return None
-
+          
           def parse_page(item, html):
               """Only accept product-scoped single offers with explicit seller, price and availability."""
               parser = LDParser()
@@ -338,7 +340,7 @@ jobs:
               if unavailable:
                   return NO, min(unavailable), "Out of stock or above price cap"
               return UNKNOWN, None, "No trusted product-scoped offer"
-
+          
           def page_check(item):
               try:
                   if not may_fetch(item["url"]):
@@ -354,12 +356,12 @@ jobs:
                   return UNKNOWN, None, f"Retailer HTTP {e.code}, not bypassed"
               except Exception as e:
                   return UNKNOWN, None, f"Page check failed ({type(e).__name__})"
-
+          
           def bb_json(path, key, params=None):
               q = {"apiKey": key, **(params or {})}
               raw, _ = request("https://api.bestbuy.com/v1/" + path + "?" + urllib.parse.urlencode(q))
               return json.loads(raw)
-
+          
           def bb_check(item, key, zipcode, radius):
               """Optional official API; local availability must come from a SKU-level store response."""
               online = (UNKNOWN, None, "API unavailable")
@@ -407,18 +409,18 @@ jobs:
                   return online, local
               except Exception:
                   return online, local
-
+          
           def webhook_url():
               url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
               if not valid_url(url, "discord.com") or not re.fullmatch(r"/api(?:/v\d+)?/webhooks/\d+/[\w.-]+", urllib.parse.urlparse(url).path):
                   raise ValueError("Set a valid Discord webhook URL in DISCORD_WEBHOOK_URL.")
               return url
-
-          def payload(item, price, label, local=None, is_api=False):
+          
+          def payload(item, price, label, local=None, is_api=False, reminder=False):
               fields = [
                   {"name":"Store","value":item["store"],"inline":True},
                   {"name":"Price","value":f"${price:,.2f}","inline":True},
-                  {"name":"Availability","value":label,"inline":False}
+                  {"name":"Availability","value":("Still available at latest check — " if reminder else "")+label,"inline":False}
               ]
               if local:
                   _, name, address, miles, _ = local
@@ -440,11 +442,11 @@ jobs:
                   embed["footer"] = {"text":"Breezy Restocks · Best Buy Developer API", "icon_url":"https://developer.bestbuy.com/images/bestbuy-logo.png"}
               message = {"username":"Breezy Restocks", "embeds":[embed], "allowed_mentions":{"parse":[]}}
               role = os.environ.get("DISCORD_ROLE_ID","").strip()
-              if re.fullmatch(r"\d{17,22}",role):
+              if not reminder and re.fullmatch(r"\d{17,22}",role):
                   message["content"] = f"<@&{role}>"
                   message["allowed_mentions"]["roles"] = [role]
               return message
-
+          
           def send(url, message):
               # Discord returns HTTP 204; if rate-limited retry once, without printing secrets.
               for attempt in range(2):
@@ -467,35 +469,45 @@ jobs:
                       print(f"Discord delivery failed: {type(e).__name__}")
                       return False
               return False
-
-          def transition(state, key, status, deliver):
-              """Unknown never clears last known availability. Record success only after delivery."""
+          
+          def transition(state, key, status, deliver, now=None):
+              """Notify on first/current availability or after a six-hour cooldown.
+              A reminder always requires new positive evidence; unknown never triggers alerts.
+              Only successful deliveries advance the timestamp.
+              """
+              now = int(time.time() if now is None else now)
+              stamp = SENT_PREFIX + key
               if status == UNKNOWN:
                   return True
               if status == NO:
                   if state.get(key) == YES:
                       state[key] = NO
+                  state.pop(stamp, None)
                   return True
-              if state.get(key) != YES:
+              if status != YES:
+                  return True
+              last = state.get(stamp)
+              if state.get(key) != YES or last is None or now - last >= REMINDER_SECONDS:
                   if not deliver():
                       return False
                   state[key] = YES
+                  state[stamp] = now
               return True
-
+          
           def load_state(path):
               if not path.exists():
                   return {}
               data = json.loads(path.read_text())
-              if not isinstance(data, dict) or any(v not in (YES,NO) for v in data.values()):
+              if not isinstance(data, dict) or any((type(v) is not int or v < 0) if k.startswith(SENT_PREFIX) else v not in (YES,NO) for k,v in data.items()):
                   raise ValueError("State file is invalid; refusing potentially duplicate alerts")
               return data
-
+          
           def persist_state(path, state):
               if load_state(path) != state:
                   temp = path.with_suffix(".tmp")
                   temp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
                   temp.replace(path)
-
+          
           def validate(cfg):
               if not re.fullmatch(r"\d{5}",str(cfg["zip"])) or not 0 < float(cfg["radius_miles"]) <= 100:
                   raise ValueError("Invalid ZIP or radius")
@@ -513,7 +525,7 @@ jobs:
                       raise ValueError("Invalid product URL or price cap")
                   if "sku" in item and (item["store"] != "Best Buy" or not str(item["sku"]).isdigit()):
                       raise ValueError("Invalid Best Buy SKU")
-
+          
           def reviewed_feed(path,cfg,now=None):
               """Validate a fresh external search observation, not a claim of current inventory."""
               now=now or dt.datetime.now(dt.timezone.utc)
@@ -556,11 +568,13 @@ jobs:
                             "source_checked":checked.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
                       if kind=="pickup": item["pickup_address"]=address
                       label={"online":"Retailer web listing reported available for online order","preorder":"Retailer web listing reported preorder available","pickup":"Retailer web listing reported pickup at named store"}[kind]
-                      result.append((item,price,label,event,key if kind!="pickup" else None))
+                      if kind=="pickup":
+                          key="feed-pickup:"+hashlib.sha256((store+"|"+ident+"|"+normalized(address)).encode()).hexdigest()[:28]
+                      result.append((item,price,label,event,key))
                   except (TypeError,ValueError,KeyError,AttributeError):
                       continue
               return result
-
+          
           def run(args):
               cfg = json.loads(Path(args.config).read_text())
               validate(cfg)
@@ -577,17 +591,14 @@ jobs:
               for item,price,label,event,direct_key in reviewed_feed(Path(args.feed),cfg):
                   if state.get(event)==YES:
                       continue
-                  if direct_key and state.get(direct_key)==YES:
+                  def feed_deliver():
+                      if args.dry_run:
+                          print(f"Search observation would notify: {item['name']} — ${price:.2f}")
+                          return True
+                      return send(hook,payload(item,price,label,reminder=state.get(direct_key)==YES))
+                  if transition(state,direct_key,YES,feed_deliver):
                       state[event]=YES
                       if not args.dry_run: persist_state(path,state)
-                      continue
-                  if args.dry_run:
-                      print(f"Search observation would notify: {item['name']} — ${price:.2f}")
-                      continue
-                  if send(hook,payload(item,price,label)):
-                      state[event]=YES
-                      if direct_key: state[direct_key]=YES
-                      persist_state(path,state)
                   else:
                       feed_failures+=1
               # At most one worker per retailer; every retailer has a status even when stock is private.
@@ -618,11 +629,11 @@ jobs:
               failures=feed_failures
               known=0
               report={}
-              def deliver(item,price,label,local=None,is_api=False):
+              def deliver(item,price,label,local=None,is_api=False,reminder=False):
                   if args.dry_run:
                       print(f"  Would notify: {item['name']} at ${price:.2f} — {label}")
                       return True
-                  return send(hook,payload(item,price,label,local,is_api))
+                  return send(hook,payload(item,price,label,local,is_api,reminder))
               with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
                   jobs=[pool.submit(scan_group,store,items) for store,items in groups.items()]
                   for job in concurrent.futures.as_completed(jobs):
@@ -639,7 +650,7 @@ jobs:
                           print(f"{store} | {item['name']} | {status} | {label}")
                           known+=int(status!=UNKNOWN or local is not None)
                           base=item["id"]+":"
-                          if not transition(state,base+"online",status,lambda:deliver(item,price,label,is_api=is_api)):
+                          if not transition(state,base+"online",status,lambda:deliver(item,price,label,is_api=is_api,reminder=state.get(base+"online")==YES)):
                               failures+=1
                           if local is not None:
                               current={base+"store:"+rec[0] for rec in local}
@@ -647,14 +658,14 @@ jobs:
                                   if k.startswith(base+"store:") and k not in current:
                                       transition(state,k,NO,lambda:True)
                               for rec in local:
-                                  if not transition(state,base+"store:"+rec[0],YES,lambda:deliver(item,rec[4],"Best Buy API: listed nearby",rec,True)):
+                                  if not transition(state,base+"store:"+rec[0],YES,lambda:deliver(item,rec[4],"Best Buy API: listed nearby",rec,True,reminder=state.get(base+"store:"+rec[0])==YES)):
                                       failures+=1
                           if not args.dry_run:
                               persist_state(path,state)
                       report[store]={"counts":counts,"catalog":catalog_status,"reasons":reasons,"discovered":discovered_count}
               total=sum(sum(r["counts"][k] for k in (YES,NO,UNKNOWN)) for r in report.values())
               summary_lines=["## Breezy Restocks — inventory check",
-                  "New alerts require first-party retailer offers under the configured price cap. Unknown is not out of stock.",
+                  "Alerts cover current first-party availability under the price cap, including existing inventory. Rechecked available items may be repeated every six hours. Unknown is not out of stock.",
                   "| Retailer | Eligible online | Out of stock / above cap | Unverified | Local check | Discovery |",
                   "|---|---:|---:|---:|---|---|"]
               fields=[]
@@ -680,7 +691,7 @@ jobs:
                   print("WARNING: zero trusted availability results. Check retailer/API access; no availability was inferred.")
               print(f"Completed: {known}/{total} trusted checks; {failures} delivery failures.")
               return 1 if failures or not known else 0
-
+          
           if __name__ == "__main__":
               parser = argparse.ArgumentParser()
               parser.add_argument("--config",default="watchlist.json")
