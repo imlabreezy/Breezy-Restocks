@@ -6,6 +6,7 @@ on:
   push:
     paths:
       - '.github/workflows/breezy.yml'
+      - '.breezy-search-feed.json'
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
@@ -38,6 +39,7 @@ jobs:
           import concurrent.futures
           import datetime as dt
           import functools
+          import hashlib
           from collections import Counter
           import json
           import os
@@ -277,6 +279,26 @@ jobs:
                   return str(seller.get("name", "")).strip().casefold()
               return str(seller or "").strip().casefold()
 
+          IMAGE_HOSTS={
+              "Best Buy": {"bbystatic.com","bestbuy.com"}, "Target":{"target.scene7.com","target.com"},
+              "Walmart":{"walmartimages.com","walmart.com"}, "GameStop":{"gamestop.com","gamestop.ca"},
+              "Costco":{"costco-static.com","costco.com"}, "Sam's Club":{"samsclub.com","walmartimages.com","samsclubimages.com"},
+              "Pokemon Center":{"pokemoncenter.com","pokemon.com"}
+          }
+          def photo_url(store,value):
+              # Only trusted retailer or known retailer CDN hosts; never guess an image.
+              if isinstance(value,list):
+                  return next((url for v in value if (url:=photo_url(store,v))),None)
+              if isinstance(value,dict):
+                  return photo_url(store,value.get("url") or value.get("contentUrl") or value.get("@id"))
+              if not isinstance(value,str) or len(value)>2000:
+                  return None
+              if value.startswith("//"):
+                  value="https:"+value
+              if any(valid_url(value,domain) for domain in IMAGE_HOSTS.get(store,set())):
+                  return value
+              return None
+
           def parse_page(item, html):
               """Only accept product-scoped single offers with explicit seller, price and availability."""
               parser = LDParser()
@@ -303,14 +325,15 @@ jobs:
                           continue
                       stock = str(o.get("availability", "")).rsplit("/",1)[-1].rsplit("#",1)[-1]
                       if stock in ("InStock", "OnlineOnly", "LimitedAvailability", "PreOrder") and price <= item["max_price"]:
-                          available.append((price, "Preorder listed online" if stock == "PreOrder" else "Available on retailer product page; local stock unverified"))
+                          available.append((price, "Preorder listed online" if stock == "PreOrder" else "Available on retailer product page; local stock unverified", photo_url(item["store"],p.get("image")) or ""))
                       elif stock in ("OutOfStock", "SoldOut", "Discontinued") or price > item["max_price"]:
                           unavailable.append(price)
               # Conflicting first-party offers could reflect different variants/fulfillment.
               if available and unavailable:
                   return UNKNOWN, None, "Conflicting offers"
               if available:
-                  price, label = min(available)
+                  price, label, picture = min(available)
+                  if picture: item["image"]=picture
                   return YES, price, label
               if unavailable:
                   return NO, min(unavailable), "Out of stock or above price cap"
@@ -343,7 +366,7 @@ jobs:
               local = None
               try:
                   sku = int(item["sku"])
-                  data = bb_json(f"products(sku={sku})", key, {"format":"json","show":"sku,name,salePrice,onlineAvailability"})
+                  data = bb_json(f"products(sku={sku})", key, {"format":"json","show":"sku,name,salePrice,onlineAvailability,image"})
                   products = data.get("products")
                   if not isinstance(products, list) or len(products) != 1 or int(products[0].get("sku", -1)) != sku:
                       return online, local
@@ -353,6 +376,8 @@ jobs:
                       return online, local
                   if item.get("discovered"):
                       item["name"]=str(product["name"])[:180]
+                  picture=photo_url(item["store"],product.get("image"))
+                  if picture: item["image"]=picture
                   if price > item["max_price"]:
                       return (NO, price, "Above price cap"), []
                   if product.get("onlineAvailability") is True:
@@ -405,6 +430,12 @@ jobs:
                   "timestamp":dt.datetime.now(dt.timezone.utc).isoformat(),
                   "footer":{"text":"Breezy Restocks · public listing; not a reservation"}
               }
+              picture=photo_url(item["store"],item.get("image"))
+              if picture: embed["thumbnail"]={"url":picture}
+              if item.get("source_checked"):
+                  fields.append({"name":"Source checked","value":item["source_checked"],"inline":False})
+              if item.get("pickup_address"):
+                  fields.append({"name":"Reported pickup location","value":item["pickup_address"][:300],"inline":False})
               if is_api:
                   embed["footer"] = {"text":"Breezy Restocks · Best Buy Developer API", "icon_url":"https://developer.bestbuy.com/images/bestbuy-logo.png"}
               message = {"username":"Breezy Restocks", "embeds":[embed], "allowed_mentions":{"parse":[]}}
@@ -483,6 +514,53 @@ jobs:
                   if "sku" in item and (item["store"] != "Best Buy" or not str(item["sku"]).isdigit()):
                       raise ValueError("Invalid Best Buy SKU")
 
+          def reviewed_feed(path,cfg,now=None):
+              """Validate a fresh external search observation, not a claim of current inventory."""
+              now=now or dt.datetime.now(dt.timezone.utc)
+              if not path.exists():
+                  return []
+              try:
+                  data=json.loads(path.read_text())
+                  rows=data["items"]
+                  if not isinstance(rows,list) or len(rows)>30: return []
+              except (OSError,ValueError,KeyError,TypeError):
+                  return []
+              result=[]
+              for row in rows:
+                  try:
+                      store=row["store"]
+                      if store not in HOSTS: continue
+                      name=str(row["name"]).strip()[:180]
+                      url=row["url"]
+                      src=row["source_url"]
+                      kind=row["status"]
+                      if kind not in {"online","preorder","pickup"}: continue
+                      if not (valid_url(url,HOSTS[store]) and valid_url(src,HOSTS[store])): continue
+                      ident=listing_id(store,url)
+                      if not ident or listing_id(store,src)!=ident: continue
+                      checked=dt.datetime.fromisoformat(row["checked_at"].replace("Z","+00:00"))
+                      if checked.tzinfo is None or not dt.timedelta(minutes=-3)<=now-checked<=dt.timedelta(minutes=90): continue
+                      if row.get("first_party_confirmed") is not True: continue
+                      price=get_price(row["price"])
+                      known=next((p for p in cfg["products"] if p["store"]==store and listing_id(store,p["url"])==ident),None)
+                      category=sealed_kind(" "+name+" ")
+                      if not known and not category: continue
+                      cap=known["max_price"] if known else cap_for(category,store)
+                      if price is None or price>cap: continue
+                      address=str(row.get("store_address","")).strip()
+                      if kind=="pickup" and not address: continue
+                      key=(known["id"] if known else "disc-"+normalized(store).replace(" ","-")+"-"+ident)+":online"
+                      # Stable evidence-event key; repeated processing of the same evidence does not spam Discord.
+                      event="feed:"+hashlib.sha256((store+"|"+ident+"|"+kind+"|"+address+"|"+checked.isoformat()).encode()).hexdigest()[:28]
+                      item={"store":store,"name":name,"url":url,"image":photo_url(store,row.get("image_url")),
+                            "source_checked":checked.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
+                      if kind=="pickup": item["pickup_address"]=address
+                      label={"online":"Retailer web listing reported available for online order","preorder":"Retailer web listing reported preorder available","pickup":"Retailer web listing reported pickup at named store"}[kind]
+                      result.append((item,price,label,event,key if kind!="pickup" else None))
+                  except (TypeError,ValueError,KeyError,AttributeError):
+                      continue
+              return result
+
           def run(args):
               cfg = json.loads(Path(args.config).read_text())
               validate(cfg)
@@ -494,6 +572,24 @@ jobs:
               path = Path(args.state)
               state = load_state(path)
               key = os.environ.get("BESTBUY_API_KEY","").strip()
+              feed_failures=0
+              # An independent search feed is supplementary when retailer pages deny direct access.
+              for item,price,label,event,direct_key in reviewed_feed(Path(args.feed),cfg):
+                  if state.get(event)==YES:
+                      continue
+                  if direct_key and state.get(direct_key)==YES:
+                      state[event]=YES
+                      if not args.dry_run: persist_state(path,state)
+                      continue
+                  if args.dry_run:
+                      print(f"Search observation would notify: {item['name']} — ${price:.2f}")
+                      continue
+                  if send(hook,payload(item,price,label)):
+                      state[event]=YES
+                      if direct_key: state[direct_key]=YES
+                      persist_state(path,state)
+                  else:
+                      feed_failures+=1
               # At most one worker per retailer; every retailer has a status even when stock is private.
               catalogs={c["store"]:c for c in cfg.get("catalogs",[])}
               groups={store:[] for store in catalogs}
@@ -514,12 +610,12 @@ jobs:
                           online,local=(UNKNOWN,None,"Retailer already denied access in this run"),None
                       else:
                           online,local=page_check(item),None
-                          if online[2] in ("Retailer HTTP 403, not bypassed","Retailer HTTP 429, not bypassed"):
+                          if online[2] in ("Retailer HTTP 403, not bypassed","Retailer HTTP 412, not bypassed","Retailer HTTP 429, not bypassed"):
                               blocked=True
                       results.append((item,online,local,is_api))
                       time.sleep(0.8)
                   return store,results,catalog_status,len(discovered)
-              failures=0
+              failures=feed_failures
               known=0
               report={}
               def deliver(item,price,label,local=None,is_api=False):
@@ -592,6 +688,7 @@ jobs:
               parser.add_argument("--test",action="store_true",help="Send a clearly labeled Discord connection test")
               parser.add_argument("--dry-run",action="store_true",help="Scan without sending alerts or writing state")
               parser.add_argument("--report",action="store_true",help="Send a coverage summary to Discord after the scan")
+              parser.add_argument("--feed",default=".breezy-search-feed.json")
               args = parser.parse_args()
               try:
                   raise SystemExit(run(args))
@@ -822,7 +919,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
           DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
-          MODE: ${{ github.event_name == 'push' && 'report' || inputs.mode || 'scan' }}
+          MODE: ${{ inputs.mode || 'scan' }}
         shell: bash
         run: |
           case "$MODE" in
@@ -842,6 +939,7 @@ jobs:
             git add .breezy-state.json
             if ! git diff --cached --quiet; then
               git commit -m "Update restock alert state [skip ci]"
+              git pull --rebase
               git push
             fi
           fi
