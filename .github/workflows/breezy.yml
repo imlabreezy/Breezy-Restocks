@@ -68,12 +68,15 @@ jobs:
               "Pokemon Center": {"pokemon center", "pokémon center", "the pokémon company international"},
               "Costco": {"costco", "costco wholesale"},
               "Sam's Club": {"sam's club", "sams club"},
-              "Rawmon": {"rawmon", "rawmon llc", "rawmon retail"}
+              "Rawmon": {"rawmon", "rawmon llc", "rawmon retail"},
+              "Cash Cards Unlimited":{"cash cards unlimited"},
+              "Game Nerdz":{"game nerdz","gamenerdz"},
+              "Gamers Guild AZ":{"gamers guild az","gamers guild"}
           }
           HOSTS = {
               "Best Buy": "bestbuy.com", "Target": "target.com", "GameStop": "gamestop.com",
               "Walmart": "walmart.com", "Pokemon Center": "pokemoncenter.com",
-              "Costco": "costco.com", "Sam's Club": "samsclub.com", "Rawmon":"rawmon.org"
+              "Costco": "costco.com", "Sam's Club": "samsclub.com", "Rawmon":"rawmon.org", "Cash Cards Unlimited":"cashcardsunlimited.com", "Game Nerdz":"gamenerdz.com", "Gamers Guild AZ":"gamersguildusa.com"
           }
           
           def valid_url(url, domain):
@@ -173,6 +176,9 @@ jobs:
               "Sam's Club": r"/ip/(?:[^?#]*/)?(\d+)(?:/|$)",
               "Pokemon Center": r"/product/([A-Za-z0-9-]+)(?:/|$)",
               "Rawmon": r"/products/([a-z0-9-]+)(?:/|$)",
+              "Cash Cards Unlimited": r"/products/([a-z0-9-]+)(?:/|$)",
+              "Gamers Guild AZ": r"/products/([a-z0-9-]+)(?:/|$)",
+              "Game Nerdz": r"^/(pokemon-[a-z0-9-]+)(?:/|$)",
           }
           def listing_id(store,url):
               if not valid_url(url,HOSTS[store]):
@@ -289,7 +295,7 @@ jobs:
               "Best Buy": {"bbystatic.com","bestbuy.com"}, "Target":{"target.scene7.com","target.com"},
               "Walmart":{"walmartimages.com","walmart.com"}, "GameStop":{"gamestop.com","gamestop.ca"},
               "Costco":{"costco-static.com","costco.com"}, "Sam's Club":{"samsclub.com","walmartimages.com","samsclubimages.com"},
-              "Pokemon Center":{"pokemoncenter.com","pokemon.com"}, "Rawmon":{"rawmon.org"}
+              "Pokemon Center":{"pokemoncenter.com","pokemon.com"}, "Rawmon":{"rawmon.org"}, "Cash Cards Unlimited":{"cashcardsunlimited.com","cdn.shopify.com"}, "Gamers Guild AZ":{"gamersguildusa.com","cdn.shopify.com"}, "Game Nerdz":{"gamenerdz.com","bigcommerce.com","bigcommerce.net"}
           }
           def photo_url(store,value):
               # Only trusted retailer or known retailer CDN hosts; never guess an image.
@@ -304,6 +310,8 @@ jobs:
               if any(valid_url(value,domain) for domain in IMAGE_HOSTS.get(store,set())):
                   return value
               return None
+          
+          SPECIALTY_ONLINE={"Cash Cards Unlimited","Game Nerdz","Gamers Guild AZ"}
           
           def parse_page(item, html):
               """Only accept product-scoped single offers with explicit seller, price and availability."""
@@ -322,7 +330,10 @@ jobs:
                   for o in offers if isinstance(offers, list) else []:
                       if not isinstance(o, dict) or is_type(o, "AggregateOffer"):
                           continue
-                      if normalized(offer_seller(o)) not in {normalized(n) for n in SELLERS[item["store"]]}:
+                      seller=normalized(offer_seller(o))
+                      # On these retailer-owned storefronts, a missing seller is acceptable
+                      # only with exact product/offer evidence; never ignore an explicit other seller.
+                      if seller not in {normalized(n) for n in SELLERS[item["store"]]} and not (item["store"] in SPECIALTY_ONLINE and not seller):
                           continue
                       if str(o.get("priceCurrency", "")).upper() != "USD":
                           continue
@@ -352,6 +363,10 @@ jobs:
                   html, final_url = request(item["url"])
                   if not valid_url(final_url, HOSTS[item["store"]]):
                       return UNKNOWN, None, "Unexpected redirect"
+                  if item["store"] in SPECIALTY_ONLINE:
+                      if listing_id(item["store"],final_url)!=listing_id(item["store"],item["url"]):
+                          return UNKNOWN,None,"Unexpected product redirect"
+                      return specialty_check(item,html)
                   # A page stating store-only is not local inventory confirmation.
                   if re.search(r'\b(?:in store only|exclusively in stores)\b', html, re.I):
                       return UNKNOWN, None, "Store-only language; local stock unverified"
@@ -390,6 +405,27 @@ jobs:
                       self.values["text"].append(data)
                       for _,_,field in self.stack:
                           if field:self.values[field].append(data)
+          
+          def specialty_check(item,html):
+              store=item["store"]
+              status,price,label=parse_page(item,html)
+              if status==NO:
+                  return status,price,label
+              parser=RawmonSummary();parser.feed(html)
+              words=normalized(" ".join(parser.all_text))
+              shipping_signal={
+                  "Cash Cards Unlimited":"in stock ready to ship",
+                  "Gamers Guild AZ":"online gamers guild az in stock",
+                  "Game Nerdz":"shipping calculated at checkout"
+              }[store]
+              if shipping_signal not in words:
+                  return UNKNOWN,None,"Online shipping stock not explicitly verified"
+              if store=="Gamers Guild AZ" and "online gamers guild az sold out" in words:
+                  return UNKNOWN,None,"Conflicting online availability"
+              if status==YES:
+                  return YES,price,"ONLINE — preorder orderable" if "preorder" in label.casefold() else "ONLINE — available to order for shipping"
+              # No guessing from a button or generic shipping copy.
+              return status,price,label
           
           def rawmon_parse(item,html):
               parser=RawmonSummary();parser.feed(html)
@@ -513,10 +549,12 @@ jobs:
                       fields.append({"name":"Pickup estimate","value":("Wait for the pickup-ready email" if item["store"]=="Rawmon" else f"At least {local[5]:g} hours after order; confirm at checkout")})
                   if len(local)>6 and local[6]:
                       fields.append({"name":"Stock warning","value":"Retailer reports low stock"})
+              pickup=bool(local or item.get("pickup_address"))
+              mode="PICKUP" if pickup and ("pickup" in label.lower() and "not confirmed" not in label.lower()) else "IN-STORE STOCK" if pickup else "PREORDER" if "preorder" in label.lower() else "AVAILABLE LISTING" if "local stock unverified" in label.lower() else "ONLINE STOCK"
               description = f"[Open exact product page]({item['url']})\nConfirm stock and price before driving or checking out."
               embed = {
-                  "title":item["name"], "url":item["url"], "description":description,
-                  "color":0x22C55E, "fields":fields,
+                  "title":f"{mode} | {item['name']}", "url":item["url"], "description":description,
+                  "color":0x22C55E if pickup else 0x3B82F6, "fields":fields,
                   "timestamp":dt.datetime.now(dt.timezone.utc).isoformat(),
                   "footer":{"text":"Breezy Restocks · public listing; not a reservation"}
               }
@@ -749,7 +787,7 @@ jobs:
                   return send(hook,payload(item,price,label,local,is_api,reminder))
               for store in groups:
                   report[store]={"counts":Counter(),"catalog":"Pending","reasons":Counter(),"discovered":0}
-              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
                   jobs=[pool.submit(scan_group,store,items) for store,items in groups.items()]
                   for job in jobs:
                       job.add_done_callback(lambda future: events.put(("done",None,future)))
@@ -1043,6 +1081,69 @@ jobs:
                 "name": "Abyss Eye Booster Pack",
                 "url": "https://rawmon.org/products/abyss-eye-booster-pack-165193j/",
                 "max_price": 7.99
+              },
+              {
+                "id": "cash-chaos",
+                "store": "Cash Cards Unlimited",
+                "name": "Pokemon Mega Evolution Chaos Rising Booster Pack",
+                "url": "https://cashcardsunlimited.com/products/pokemon-mega-evolution-chaos-rising-booster-pack",
+                "max_price": 7.99
+              },
+              {
+                "id": "cash-perfect",
+                "store": "Cash Cards Unlimited",
+                "name": "Pokemon Mega Evolution Perfect Order Booster Pack",
+                "url": "https://cashcardsunlimited.com/products/pokemon-mega-evolution-perfect-order-booster-pack",
+                "max_price": 7.99
+              },
+              {
+                "id": "cash-delta",
+                "store": "Cash Cards Unlimited",
+                "name": "Pokemon Mega Evolution Delta Reign Booster Pack",
+                "url": "https://cashcardsunlimited.com/products/pokemon-mega-evolution-delta-reign-booster-pack-me06-delta-reign-dlr",
+                "max_price": 7.99
+              },
+              {
+                "id": "cash-abyss",
+                "store": "Cash Cards Unlimited",
+                "name": "Pokemon TCG Abyss Eye Japanese Booster Pack",
+                "url": "https://cashcardsunlimited.com/products/pokemon-tcg-abyss-eye-japanese-booster-pack",
+                "max_price": 7.99
+              },
+              {
+                "id": "gn-perfect",
+                "store": "Game Nerdz",
+                "name": "Pokemon Mega Evolution Perfect Order Sleeved Booster Pack",
+                "url": "https://www.gamenerdz.com/pokemon-mega-evolution-perfect-order-sleeved-booster-pack",
+                "max_price": 7.99
+              },
+              {
+                "id": "gn-chaos",
+                "store": "Game Nerdz",
+                "name": "Pokemon Mega Evolution Chaos Rising Booster Box",
+                "url": "https://www.gamenerdz.com/pokemon-mega-evolution-chaos-rising-booster-box",
+                "max_price": 199.99
+              },
+              {
+                "id": "gn-30th-bundle",
+                "store": "Game Nerdz",
+                "name": "Pokemon 30th Celebration Booster Bundle",
+                "url": "https://www.gamenerdz.com/pokemon-30th-celebration-booster-bundle",
+                "max_price": 31.99
+              },
+              {
+                "id": "gg-delta-pack",
+                "store": "Gamers Guild AZ",
+                "name": "Pokemon TCG Mega Evolution 6 Delta Reign Booster Pack",
+                "url": "https://www.gamersguildusa.com/products/pokemon-tcg-mega-evolution-6-delta-reign-booster-pack",
+                "max_price": 7.99
+              },
+              {
+                "id": "gg-30th-bundle",
+                "store": "Gamers Guild AZ",
+                "name": "Pokemon TCG 30th Celebration Booster Bundle",
+                "url": "https://www.gamersguildusa.com/products/pokemon-tcg-30th-celebration-booster-bundle",
+                "max_price": 31.99
               }
             ],
             "catalogs": [
@@ -1077,6 +1178,18 @@ jobs:
               {
                 "store": "Rawmon",
                 "url": "https://rawmon.org/product-category/pokemon/"
+              },
+              {
+                "store": "Cash Cards Unlimited",
+                "url": "https://cashcardsunlimited.com/collections/pokemon-sealed-product"
+              },
+              {
+                "store": "Game Nerdz",
+                "url": "https://www.gamenerdz.com/pokemon?page=2"
+              },
+              {
+                "store": "Gamers Guild AZ",
+                "url": "https://www.gamersguildusa.com/collections/pokemon-sealed-product"
               }
             ],
             "max_discovered_per_store": 3
