@@ -536,10 +536,21 @@ jobs:
               return message
           
           def send(url, message):
-              # Discord returns HTTP 204; if rate-limited retry once, without printing secrets.
+              # Require persisted-message acknowledgement, not an empty asynchronous 204.
+              # Preserve an optional thread_id without logging it or the webhook URL.
+              parsed=urllib.parse.urlsplit(url)
+              params=[(k,v) for k,v in urllib.parse.parse_qsl(parsed.query,keep_blank_values=True) if k!="wait"]
+              params.append(("wait","true"))
+              url=urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(params)))
+              
               for attempt in range(2):
                   try:
-                      request(url, payload=message, max_bytes=100_000)
+                      body,_=request(url,payload=message,max_bytes=100_000)
+                      receipt=json.loads(body)
+                      if not isinstance(receipt,dict) or not all(re.fullmatch(r"\d{17,22}",str(receipt.get(k,""))) for k in ("id","channel_id")):
+                          print("Discord did not return a valid message receipt.")
+                          return False
+                      print("Discord confirmed message creation.",flush=True)
                       return True
                   except urllib.error.HTTPError as e:
                       if e.code == 429 and attempt == 0:
@@ -671,9 +682,11 @@ jobs:
               if args.test:
                   if args.dry_run:
                       raise ValueError("--test cannot be combined with --dry-run")
-                  return 0 if send(hook,{"username":"Breezy Restocks","content":"✅ Breezy Restocks is connected! This is a test, not a real stock alert.","allowed_mentions":{"parse":[]}}) else 1
+                  return 0 if send(hook,{"username":"Breezy Restocks","content":"✅ Breezy Restocks delivery test — connection check. This is not a stock alert.","allowed_mentions":{"parse":[]}}) else 1
               path = Path(args.state)
               state = load_state(path)
+              if getattr(args,"resend_current",False):
+                  state={k:v for k,v in state.items() if not k.startswith(SENT_PREFIX)}
               key = os.environ.get("BESTBUY_API_KEY","").strip()
               feed_failures=0
               # An independent search feed is supplementary when retailer pages deny direct access.
@@ -823,6 +836,7 @@ jobs:
               parser.add_argument("--test",action="store_true",help="Send a clearly labeled Discord connection test")
               parser.add_argument("--dry-run",action="store_true",help="Scan without sending alerts or writing state")
               parser.add_argument("--report",action="store_true",help="Send a coverage summary to Discord after the scan")
+              parser.add_argument("--resend-current",action="store_true",help="Recheck and resend current stock once")
               parser.add_argument("--skip-discovery",action="store_true",help="Fast scan of saved product listings only")
               parser.add_argument("--feed",default=".breezy-search-feed.json")
               args = parser.parse_args()
@@ -1073,9 +1087,15 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
           DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
+          VERIFY_DELIVERY: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Verify Discord delivery and require message receipt' }}
           MODE: ${{ inputs.mode || (github.event.schedule == '7,12,22,27,37,42,52,57 * * * *' && 'fast' || 'scan') }}
         shell: bash
         run: |
+          if [ "$VERIFY_DELIVERY" = "true" ]; then
+            python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --test
+            python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --resend-current
+            exit $?
+          fi
           case "$MODE" in
             test) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --test ;;
             dry-run) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --dry-run ;;
