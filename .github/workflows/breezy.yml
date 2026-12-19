@@ -8,7 +8,8 @@ on:
       - '.github/workflows/breezy.yml'
       - '.breezy-search-feed.json'
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '2,17,32,47 * * * *' # full scan and discovery
+    - cron: '7,12,22,27,37,42,52,57 * * * *' # fast saved-product scan
   workflow_dispatch:
     inputs:
       mode:
@@ -43,6 +44,7 @@ jobs:
           from collections import Counter
           import json
           import os
+          import queue
           import re
           import time
           import urllib.error
@@ -399,10 +401,12 @@ jobs:
                                   continue
                               ident = str(s.get("storeId") or s.get("storeID") or "").strip()
                               name = str(s.get("name") or s.get("longName") or "").strip()
-                              address = ", ".join(str(s.get(k, "")).strip() for k in ("address","city","region","postalCode") if s.get(k))
+                              address = ", ".join(str(v).strip() for v in (s.get("address"),s.get("city"),s.get("state") or s.get("region"),s.get("postalCode")) if v)
                               if not ident or not name or not address:
                                   raise ValueError("store identity unavailable")
-                              records.append((ident, name, address, distance, price))
+                              hours=s.get("minPickupHours")
+                              pickup=(response.get("ispuEligible") is True and type(hours) in (int,float) and 0<=hours<=168)
+                              records.append((ident, name, address, distance, price, hours if pickup else None, s.get("lowStock") is True))
                           local = records
                   except Exception:
                       local = None  # API changed/failed; do not mark stores out of stock
@@ -423,8 +427,12 @@ jobs:
                   {"name":"Availability","value":("Still available at latest check — " if reminder else "")+label,"inline":False}
               ]
               if local:
-                  _, name, address, miles, _ = local
+                  _, name, address, miles, _ = local[:5]
                   fields.append({"name":"Nearby store","value":f"{name}\n{address}\n{miles:.1f} miles from configured ZIP"})
+                  if len(local)>5 and local[5] is not None:
+                      fields.append({"name":"Pickup estimate","value":f"At least {local[5]:g} hours after order; confirm at checkout"})
+                  if len(local)>6 and local[6]:
+                      fields.append({"name":"Stock warning","value":"Retailer reports low stock"})
               description = f"[Open exact product page]({item['url']})\nConfirm stock and price before driving or checking out."
               embed = {
                   "title":item["name"], "url":item["url"], "description":description,
@@ -588,7 +596,7 @@ jobs:
               key = os.environ.get("BESTBUY_API_KEY","").strip()
               feed_failures=0
               # An independent search feed is supplementary when retailer pages deny direct access.
-              for item,price,label,event,direct_key in reviewed_feed(Path(args.feed),cfg):
+              for item,price,label,event,direct_key in sorted(reviewed_feed(Path(args.feed),cfg),key=lambda row: not bool(row[0].get("pickup_address"))):
                   if state.get(event)==YES:
                       continue
                   def feed_deliver():
@@ -606,14 +614,12 @@ jobs:
               groups={store:[] for store in catalogs}
               for item in cfg["products"]:
                   groups.setdefault(item["store"], []).append(item)
+              events=queue.SimpleQueue()
               def scan_group(store,items):
-                  results=[]
-                  catalog_status="No catalog configured"
-                  discovered=[]
-                  if store in catalogs:
-                      discovered,catalog_status=discover(catalogs[store],items,int(cfg.get("max_discovered_per_store",3)))
+                  catalog_status="Seed-only fast scan"
                   blocked=False
-                  for item in items+discovered:
+                  def scan_item(item):
+                      nonlocal blocked
                       is_api=bool(key and item.get("sku") and store=="Best Buy")
                       if is_api:
                           online,local=bb_check(item,key,str(cfg["zip"]),float(cfg["radius_miles"]))
@@ -623,9 +629,18 @@ jobs:
                           online,local=page_check(item),None
                           if online[2] in ("Retailer HTTP 403, not bypassed","Retailer HTTP 412, not bypassed","Retailer HTTP 429, not bypassed"):
                               blocked=True
-                      results.append((item,online,local,is_api))
+                      events.put(("item",store,(item,online,local,is_api)))
                       time.sleep(0.8)
-                  return store,results,catalog_status,len(discovered)
+                  for item in items:
+                      scan_item(item)
+                  discovered=[]
+                  if not args.skip_discovery and store in catalogs and not blocked:
+                      discovered,catalog_status=discover(catalogs[store],items,int(cfg.get("max_discovered_per_store",3)))
+                      for item in discovered:
+                          scan_item(item)
+                  elif blocked:
+                      catalog_status="Skipped after retailer denied access"
+                  return store,catalog_status,len(discovered)
               failures=feed_failures
               known=0
               report={}
@@ -634,35 +649,59 @@ jobs:
                       print(f"  Would notify: {item['name']} at ${price:.2f} — {label}")
                       return True
                   return send(hook,payload(item,price,label,local,is_api,reminder))
+              for store in groups:
+                  report[store]={"counts":Counter(),"catalog":"Pending","reasons":Counter(),"discovered":0}
               with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
                   jobs=[pool.submit(scan_group,store,items) for store,items in groups.items()]
-                  for job in concurrent.futures.as_completed(jobs):
-                      store,results,catalog_status,discovered_count=job.result()
-                      counts=Counter()
-                      reasons=Counter()
-                      for item,online,local,is_api in results:
-                          status,price,label=online
-                          counts[status]+=1
-                          if status==UNKNOWN: reasons[label]+=1
-                          if local is not None:
-                              counts["local_checks"]+=1
-                              counts["nearby_locations"]+=len(local)
-                          print(f"{store} | {item['name']} | {status} | {label}")
-                          known+=int(status!=UNKNOWN or local is not None)
-                          base=item["id"]+":"
-                          if not transition(state,base+"online",status,lambda:deliver(item,price,label,is_api=is_api,reminder=state.get(base+"online")==YES)):
-                              failures+=1
-                          if local is not None:
-                              current={base+"store:"+rec[0] for rec in local}
-                              for k in list(state):
-                                  if k.startswith(base+"store:") and k not in current:
-                                      transition(state,k,NO,lambda:True)
-                              for rec in local:
-                                  if not transition(state,base+"store:"+rec[0],YES,lambda:deliver(item,rec[4],"Best Buy API: listed nearby",rec,True,reminder=state.get(base+"store:"+rec[0])==YES)):
-                                      failures+=1
-                          if not args.dry_run:
-                              persist_state(path,state)
-                      report[store]={"counts":counts,"catalog":catalog_status,"reasons":reasons,"discovered":discovered_count}
+                  for job in jobs:
+                      job.add_done_callback(lambda future: events.put(("done",None,future)))
+                  remaining=len(jobs)
+                  while remaining:
+                      kind,store,data=events.get()
+                      if kind=="done":
+                          remaining-=1
+                          store,catalog_status,discovered_count=data.result()
+                          report[store]["catalog"]=catalog_status
+                          report[store]["discovered"]=discovered_count
+                          continue
+                      item,online,local,is_api=data
+                      counts=report[store]["counts"]
+                      reasons=report[store]["reasons"]
+                      status,price,label=online
+                      counts[status]+=1
+                      if status==UNKNOWN: reasons[label]+=1
+                      if local is not None:
+                          counts["local_checks"]+=1
+                          counts["nearby_locations"]+=len(local)
+                          counts["pickup_locations"]+=sum(rec[5] is not None for rec in local)
+                      print(f"{store} | {item['name']} | {status} | {label}",flush=True)
+                      known+=int(status!=UNKNOWN or local is not None)
+                      base=item["id"]+":"
+                      # Pickup first, then online; delivery occurs as each item completes.
+                      if local is not None:
+                          current=set()
+                          for rec in local:
+                              loc_key=base+"store:"+rec[0]
+                              pickup_key=base+"pickup:"+rec[0]
+                              current.add(loc_key)
+                              pickup=rec[5] is not None
+                              if pickup:
+                                  current.add(pickup_key)
+                              alert_key=pickup_key if pickup else loc_key
+                              local_label="IN-STORE PICKUP — retailer API lists pickup eligibility" if pickup else "IN-STORE STOCK — pickup not confirmed"
+                              if not transition(state,alert_key,YES,lambda:deliver(item,rec[4],local_label,rec,True,reminder=state.get(alert_key)==YES)):
+                                  failures+=1
+                              elif pickup:
+                                  # Avoid sending the weaker shelf-stock alert on the same observation.
+                                  state[loc_key]=YES
+                                  state[SENT_PREFIX+loc_key]=state[SENT_PREFIX+alert_key]
+                          for k in list(state):
+                              if (k.startswith(base+"store:") or k.startswith(base+"pickup:")) and k not in current:
+                                  transition(state,k,NO,lambda:True)
+                      if not transition(state,base+"online",status,lambda:deliver(item,price,label,is_api=is_api,reminder=state.get(base+"online")==YES)):
+                          failures+=1
+                      if not args.dry_run:
+                          persist_state(path,state)
               total=sum(sum(r["counts"][k] for k in (YES,NO,UNKNOWN)) for r in report.values())
               summary_lines=["## Breezy Restocks — inventory check",
                   "Alerts cover current first-party availability under the price cap, including existing inventory. Rechecked available items may be repeated every six hours. Unknown is not out of stock.",
@@ -671,7 +710,7 @@ jobs:
               fields=[]
               for store in sorted(report):
                   r=report[store]; c=r["counts"]
-                  nearby=f"{c['nearby_locations']} store matches; {c['local_checks']} SKU checks" if c["local_checks"] else "Not verified"
+                  nearby=f"{c['nearby_locations']} store matches; {c['pickup_locations']} confirmed pickup; {c['local_checks']} SKU checks" if c["local_checks"] else "Not verified"
                   summary_lines.append(f"| {store} | {c[YES]} | {c[NO]} | {c[UNKNOWN]} | {nearby} | {r['catalog']} |")
                   detail="; ".join(f"{v}× {k}" for k,v in r["reasons"].most_common(2))
                   display=f"{c[YES]} eligible · {c[NO]} unavailable/above cap · {c[UNKNOWN]} unverified\nLocal: {nearby}\nCatalog: {r['catalog']}"
@@ -699,6 +738,7 @@ jobs:
               parser.add_argument("--test",action="store_true",help="Send a clearly labeled Discord connection test")
               parser.add_argument("--dry-run",action="store_true",help="Scan without sending alerts or writing state")
               parser.add_argument("--report",action="store_true",help="Send a coverage summary to Discord after the scan")
+              parser.add_argument("--skip-discovery",action="store_true",help="Fast scan of saved product listings only")
               parser.add_argument("--feed",default=".breezy-search-feed.json")
               args = parser.parse_args()
               try:
@@ -930,13 +970,14 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
           DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
-          MODE: ${{ inputs.mode || 'scan' }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '7,12,22,27,37,42,52,57 * * * *' && 'fast' || 'scan') }}
         shell: bash
         run: |
           case "$MODE" in
             test) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --test ;;
             dry-run) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --dry-run ;;
             scan) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json ;;
+            fast) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --skip-discovery ;;
             report) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --report ;;
             *) exit 2 ;;
           esac
