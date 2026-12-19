@@ -26,7 +26,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Prepare scanner and watchlist
@@ -37,6 +37,8 @@ jobs:
           import argparse
           import concurrent.futures
           import datetime as dt
+          import functools
+          from collections import Counter
           import json
           import os
           import re
@@ -48,7 +50,7 @@ jobs:
           from html.parser import HTMLParser
           from pathlib import Path
 
-          UA = "BreezyRestocks/1.0 (personal product availability monitor)"
+          UA = "BreezyRestocks/2.0 (personal product availability monitor)"
           UNKNOWN = "unknown"
           NO = "unavailable"
           YES = "available"
@@ -83,20 +85,24 @@ jobs:
                       raise ValueError("response too large")
                   return body.decode("utf-8", errors="replace"), res.geturl()
 
-          def may_fetch(url):
-              parsed = urllib.parse.urlparse(url)
-              robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+          @functools.lru_cache(maxsize=30)
+          def robots_policy(robots_url):
               try:
                   body, _ = request(robots_url, timeout=8, max_bytes=300_000)
               except urllib.error.HTTPError as e:
-                  return e.code == 404
+                  return True if e.code == 404 else False
               except Exception:
                   return False
               rp = urllib.robotparser.RobotFileParser()
               rp.parse(body.splitlines())
               if rp.crawl_delay(UA) is not None:
                   return False  # no scan if a delay is required; do not bypass it
-              return rp.can_fetch(UA, url)
+              return rp
+
+          def may_fetch(url):
+              parsed = urllib.parse.urlparse(url)
+              policy = robots_policy(f"{parsed.scheme}://{parsed.netloc}/robots.txt")
+              return policy if isinstance(policy, bool) else policy.can_fetch(UA, url)
 
           class LDParser(HTMLParser):
               def __init__(self):
@@ -135,12 +141,128 @@ jobs:
               return isinstance(types, list) and any(str(t).rsplit("/", 1)[-1] == name for t in types)
 
           def normalized(s):
-              return re.sub(r"[^a-z0-9 ]", "", str(s).casefold().replace("é", "e")).strip()
+              return " ".join(re.sub(r"[^a-z0-9 ]", " ", str(s).casefold().replace("é", "e")).split())
 
           def product_matches(item, p):
               title = normalized(p.get("name", ""))
+              if item.get("discovered"):
+                  if ("pokemon" not in title and "pokmon" not in title) or sealed_kind(title) != item["kind"]:
+                      return False
+                  url = p.get("url")
+                  if isinstance(url, str) and url:
+                      url = urllib.parse.urljoin(item["url"],url)
+                      return valid_url(url,HOSTS[item["store"]]) and listing_id(item["store"],url)==listing_id(item["store"],item["url"])
+                  return True
               wanted = normalized(item["name"])
               return bool(wanted) and wanted in title
+
+          # Discovery is deliberately bounded. Only recognized product detail routes qualify.
+          PRODUCT_PATH = {
+              "Target": r"/p/(?:[^?#]*/)?A-(\d+)(?:/|$)",
+              "Best Buy": r"/product/(?:[^?#]+/)?([0-9]{5,}|[A-Z0-9]{8,})(?:/|$)",
+              "Walmart": r"/ip/(?:[^?#]*/)?(\d+)(?:/|$)",
+              "GameStop": r"/toys-games/trading-cards/products/(?:[^?#]*/)?(\d+)\.html$",
+              "Costco": r"/p/-/(?:[^?#]*/)?(\d+)(?:/|$)",
+              "Sam's Club": r"/ip/(?:[^?#]*/)?(\d+)(?:/|$)",
+              "Pokemon Center": r"/product/([A-Za-z0-9-]+)(?:/|$)",
+          }
+          def listing_id(store,url):
+              if not valid_url(url,HOSTS[store]):
+                  return None
+              m=re.search(PRODUCT_PATH[store],urllib.parse.urlparse(url).path,re.I)
+              return m.group(1).lower() if m else None
+
+          def sealed_kind(text):
+              text=normalized(text)
+              if any(x in text for x in (" empty ", " proxy ", " replica ", " mystery ", " graded ", " digital ", " sleeves ", " single card ", " card binder ", " deck box ")):
+                  return None
+              formats=[
+                  ("ultra premium collection",179.99),("booster display box",199.99),
+                  ("booster box",199.99),("elite trainer box",69.99),("booster bundle",31.99),
+                  ("premium collection",69.99),("figure collection",39.99),("knock out collection",12.99),
+                  ("mini tin",12.99),("poster collection",19.99),("ex box",29.99),
+                  ("booster pack",7.99),("tin",29.99)]
+              for kind,_ in formats:
+                  if kind in text:
+                      return kind
+              return None
+
+          def cap_for(kind,store):
+              caps={"ultra premium collection":179.99,"booster display box":199.99,"booster box":199.99,
+                    "elite trainer box":69.99,"booster bundle":31.99,"premium collection":69.99,
+                    "figure collection":39.99,"knock out collection":12.99,"mini tin":12.99,
+                    "poster collection":19.99,"ex box":29.99,"booster pack":7.99,"tin":29.99}
+              if kind=="elite trainer box" and store=="Pokemon Center":
+                  return 79.99
+              return caps[kind]
+
+          class CatalogParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.current=None
+                  self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=="a":
+                      self.current=[a.get("href",""),a.get("aria-label","")+" "+a.get("title","")]
+                  elif tag=="img" and self.current:
+                      self.current[1]+=" "+a.get("alt","")
+              def handle_data(self,data):
+                  if self.current:
+                      self.current[1]+=" "+data
+              def handle_endtag(self,tag):
+                  if tag=="a" and self.current:
+                      self.links.append(self.current)
+                      self.current=None
+
+          def catalog_candidates(store,url,html,seen,max_new=3):
+              parser=CatalogParser()
+              parser.feed(html)
+              candidates=[]
+              for href,label in parser.links:
+                  link=urllib.parse.urljoin(url,href)
+                  if not valid_url(link,HOSTS[store]):
+                      continue
+                  path=urllib.parse.urlparse(link).path
+                  link=urllib.parse.urlunparse(("https",urllib.parse.urlparse(link).netloc,path,"","",""))
+                  ident=listing_id(store,link)
+                  if not ident or ident in seen:
+                      continue
+                  slug=urllib.parse.unquote(path).replace("-"," ")
+                  title=" ".join(label.split())
+                  searchable=normalized(title+" "+slug)
+                  if not ("pokemon" in searchable or "pokmon" in searchable):
+                      continue
+                  kind=sealed_kind(searchable)
+                  if not kind:
+                      continue
+                  seen.add(ident)
+                  title=title[:160] if title else "Pokemon "+kind
+                  item={"id":"disc-"+normalized(store).replace(" ","-")+"-"+ident,"store":store,
+                        "name":title,"url":link,"kind":kind,"discovered":True,"max_price":cap_for(kind,store)}
+                  if store=="Best Buy" and ident.isdigit():
+                      item["sku"]=int(ident)
+                  score=0 if "30th celebration" in searchable or "30th anniversary" in searchable else 1
+                  candidates.append((score,item))
+              candidates.sort(key=lambda x:x[0])
+              return [item for _,item in candidates[:max_new]]
+
+          def discover(catalog,items,limit):
+              store=catalog["store"]
+              url=catalog["url"]
+              try:
+                  if not may_fetch(url):
+                      return [],"catalog access unavailable or robots disallowed"
+                  html,final_url=request(url)
+                  if not valid_url(final_url,HOSTS[store]):
+                      return [],"unexpected catalog redirect"
+                  seen={listing_id(store,item["url"]) for item in items}
+                  candidates=catalog_candidates(store,final_url,html,seen,limit)
+                  return candidates,f"{len(candidates)} new product links selected"
+              except urllib.error.HTTPError as e:
+                  return [],f"catalog HTTP {e.code}, not bypassed"
+              except Exception as e:
+                  return [],f"catalog unavailable ({type(e).__name__})"
 
           def get_price(value):
               try:
@@ -150,7 +272,7 @@ jobs:
                   return None
 
           def offer_seller(offer):
-              seller = offer.get("seller")
+              seller = offer.get("seller") or offer.get("offeredBy")
               if isinstance(seller, dict):
                   return str(seller.get("name", "")).strip().casefold()
               return str(seller or "").strip().casefold()
@@ -160,6 +282,10 @@ jobs:
               parser = LDParser()
               parser.feed(html)
               matches = [n for n in walk(parser.docs) if is_type(n, "Product") and product_matches(item, n)]
+              if item.get("discovered"):
+                  if len(matches)!=1:
+                      return UNKNOWN,None,"Discovered product identity is ambiguous"
+                  item["name"]=str(matches[0]["name"])[:180]
               available, unavailable = [], []
               for p in matches:
                   offers = p.get("offers", [])
@@ -168,7 +294,7 @@ jobs:
                   for o in offers if isinstance(offers, list) else []:
                       if not isinstance(o, dict) or is_type(o, "AggregateOffer"):
                           continue
-                      if offer_seller(o) not in SELLERS[item["store"]]:
+                      if normalized(offer_seller(o)) not in {normalized(n) for n in SELLERS[item["store"]]}:
                           continue
                       if str(o.get("priceCurrency", "")).upper() != "USD":
                           continue
@@ -177,7 +303,7 @@ jobs:
                           continue
                       stock = str(o.get("availability", "")).rsplit("/",1)[-1].rsplit("#",1)[-1]
                       if stock in ("InStock", "OnlineOnly", "LimitedAvailability", "PreOrder") and price <= item["max_price"]:
-                          available.append((price, "Preorder listed online" if stock == "PreOrder" else "Available on product page"))
+                          available.append((price, "Preorder listed online" if stock == "PreOrder" else "Available on retailer product page; local stock unverified"))
                       elif stock in ("OutOfStock", "SoldOut", "Discontinued") or price > item["max_price"]:
                           unavailable.append(price)
               # Conflicting first-party offers could reflect different variants/fulfillment.
@@ -201,6 +327,8 @@ jobs:
                   if re.search(r'\b(?:in store only|exclusively in stores)\b', html, re.I):
                       return UNKNOWN, None, "Store-only language; local stock unverified"
                   return parse_page(item, html)
+              except urllib.error.HTTPError as e:
+                  return UNKNOWN, None, f"Retailer HTTP {e.code}, not bypassed"
               except Exception as e:
                   return UNKNOWN, None, f"Page check failed ({type(e).__name__})"
 
@@ -223,6 +351,8 @@ jobs:
                   price = get_price(product.get("salePrice"))
                   if not product_matches(item, product) or price is None:
                       return online, local
+                  if item.get("discovered"):
+                      item["name"]=str(product["name"])[:180]
                   if price > item["max_price"]:
                       return (NO, price, "Above price cap"), []
                   if product.get("onlineAvailability") is True:
@@ -339,6 +469,11 @@ jobs:
               if not re.fullmatch(r"\d{5}",str(cfg["zip"])) or not 0 < float(cfg["radius_miles"]) <= 100:
                   raise ValueError("Invalid ZIP or radius")
               ids = set()
+              if not 0<=int(cfg.get("max_discovered_per_store",0))<=5:
+                  raise ValueError("Invalid discovery limit")
+              for catalog in cfg.get("catalogs",[]):
+                  if catalog["store"] not in HOSTS or not valid_url(catalog["url"],HOSTS[catalog["store"]]):
+                      raise ValueError("Invalid catalog")
               for item in cfg["products"]:
                   if item["id"] in ids or ":" in item["id"]:
                       raise ValueError("Duplicate or invalid product id")
@@ -359,51 +494,95 @@ jobs:
               path = Path(args.state)
               state = load_state(path)
               key = os.environ.get("BESTBUY_API_KEY","").strip()
-              # One worker per retailer to avoid concurrent polling of the same public site.
-              groups = {}
+              # At most one worker per retailer; every retailer has a status even when stock is private.
+              catalogs={c["store"]:c for c in cfg.get("catalogs",[])}
+              groups={store:[] for store in catalogs}
               for item in cfg["products"]:
                   groups.setdefault(item["store"], []).append(item)
-              def scan_group(items):
-                  results = []
-                  for item in items:
-                      is_api = bool(key and item.get("sku") and item["store"] == "Best Buy")
+              def scan_group(store,items):
+                  results=[]
+                  catalog_status="No catalog configured"
+                  discovered=[]
+                  if store in catalogs:
+                      discovered,catalog_status=discover(catalogs[store],items,int(cfg.get("max_discovered_per_store",3)))
+                  blocked=False
+                  for item in items+discovered:
+                      is_api=bool(key and item.get("sku") and store=="Best Buy")
                       if is_api:
-                          online, local = bb_check(item, key, str(cfg["zip"]), float(cfg["radius_miles"]))
+                          online,local=bb_check(item,key,str(cfg["zip"]),float(cfg["radius_miles"]))
+                      elif blocked:
+                          online,local=(UNKNOWN,None,"Retailer already denied access in this run"),None
                       else:
-                          online, local = page_check(item), None
-                      results.append((item, online, local, is_api))
-                      time.sleep(0.5)
-                  return results
-              failures = 0
-              known = 0
-              def deliver(item, price, label, local=None, is_api=False):
+                          online,local=page_check(item),None
+                          if online[2] in ("Retailer HTTP 403, not bypassed","Retailer HTTP 429, not bypassed"):
+                              blocked=True
+                      results.append((item,online,local,is_api))
+                      time.sleep(0.8)
+                  return store,results,catalog_status,len(discovered)
+              failures=0
+              known=0
+              report={}
+              def deliver(item,price,label,local=None,is_api=False):
                   if args.dry_run:
                       print(f"  Would notify: {item['name']} at ${price:.2f} — {label}")
                       return True
-                  return send(hook, payload(item,price,label,local,is_api))
-              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                  jobs = [pool.submit(scan_group, items) for items in groups.values()]
+                  return send(hook,payload(item,price,label,local,is_api))
+              with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+                  jobs=[pool.submit(scan_group,store,items) for store,items in groups.items()]
                   for job in concurrent.futures.as_completed(jobs):
-                      for item, online, local, is_api in job.result():
-                          status, price, label = online
-                          print(f"{item['store']} | {item['name']} | {status} | {label}")
-                          known += int(status != UNKNOWN or local is not None)
-                          base = item["id"] + ":"
-                          if not transition(state,base+"online",status,lambda: deliver(item,price,label,is_api=is_api)):
-                              failures += 1
+                      store,results,catalog_status,discovered_count=job.result()
+                      counts=Counter()
+                      reasons=Counter()
+                      for item,online,local,is_api in results:
+                          status,price,label=online
+                          counts[status]+=1
+                          if status==UNKNOWN: reasons[label]+=1
                           if local is not None:
-                              current = {base+"store:"+s[0] for s in local}
+                              counts["local_checks"]+=1
+                              counts["nearby_locations"]+=len(local)
+                          print(f"{store} | {item['name']} | {status} | {label}")
+                          known+=int(status!=UNKNOWN or local is not None)
+                          base=item["id"]+":"
+                          if not transition(state,base+"online",status,lambda:deliver(item,price,label,is_api=is_api)):
+                              failures+=1
+                          if local is not None:
+                              current={base+"store:"+rec[0] for rec in local}
                               for k in list(state):
                                   if k.startswith(base+"store:") and k not in current:
-                                      transition(state,k,NO,lambda: True)
-                              for s in local:
-                                  if not transition(state,base+"store:"+s[0],YES,lambda: deliver(item,s[4],"Best Buy API: listed nearby",s,True)):
-                                      failures += 1
+                                      transition(state,k,NO,lambda:True)
+                              for rec in local:
+                                  if not transition(state,base+"store:"+rec[0],YES,lambda:deliver(item,rec[4],"Best Buy API: listed nearby",rec,True)):
+                                      failures+=1
                           if not args.dry_run:
                               persist_state(path,state)
+                      report[store]={"counts":counts,"catalog":catalog_status,"reasons":reasons,"discovered":discovered_count}
+              total=sum(sum(r["counts"][k] for k in (YES,NO,UNKNOWN)) for r in report.values())
+              summary_lines=["## Breezy Restocks — inventory check",
+                  "New alerts require first-party retailer offers under the configured price cap. Unknown is not out of stock.",
+                  "| Retailer | Eligible online | Out of stock / above cap | Unverified | Local check | Discovery |",
+                  "|---|---:|---:|---:|---|---|"]
+              fields=[]
+              for store in sorted(report):
+                  r=report[store]; c=r["counts"]
+                  nearby=f"{c['nearby_locations']} store matches; {c['local_checks']} SKU checks" if c["local_checks"] else "Not verified"
+                  summary_lines.append(f"| {store} | {c[YES]} | {c[NO]} | {c[UNKNOWN]} | {nearby} | {r['catalog']} |")
+                  detail="; ".join(f"{v}× {k}" for k,v in r["reasons"].most_common(2))
+                  display=f"{c[YES]} eligible · {c[NO]} unavailable/above cap · {c[UNKNOWN]} unverified\nLocal: {nearby}\nCatalog: {r['catalog']}"
+                  if detail: display+="\n"+detail
+                  fields.append({"name":store,"value":display[:1000],"inline":False})
+              print("\n".join(summary_lines))
+              log=os.environ.get("GITHUB_STEP_SUMMARY")
+              if log:
+                  with open(log,"a") as f:
+                      f.write("\n".join(summary_lines)+"\n")
+              if args.report and not args.dry_run:
+                  report_embed={"title":"Breezy Restocks — first inventory check","description":"All configured retailers were attempted. Unverified does not mean out of stock. Separate alerts contain product links. Local inventory requires a location-specific source.","color":0x3B82F6,
+                                "fields":fields,"timestamp":dt.datetime.now(dt.timezone.utc).isoformat()}
+                  if not send(hook,{"username":"Breezy Restocks","embeds":[report_embed],"allowed_mentions":{"parse":[]}}):
+                      failures+=1
               if not known:
                   print("WARNING: zero trusted availability results. Check retailer/API access; no availability was inferred.")
-              print(f"Completed: {known}/{len(cfg['products'])} trusted checks; {failures} delivery failures.")
+              print(f"Completed: {known}/{total} trusted checks; {failures} delivery failures.")
               return 1 if failures or not known else 0
 
           if __name__ == "__main__":
@@ -412,6 +591,7 @@ jobs:
               parser.add_argument("--state",default=".breezy-state.json")
               parser.add_argument("--test",action="store_true",help="Send a clearly labeled Discord connection test")
               parser.add_argument("--dry-run",action="store_true",help="Scan without sending alerts or writing state")
+              parser.add_argument("--report",action="store_true",help="Send a coverage summary to Discord after the scan")
               args = parser.parse_args()
               try:
                   raise SystemExit(run(args))
@@ -511,8 +691,130 @@ jobs:
                 "name": "30th Celebration Ultra-Premium Collection",
                 "url": "https://www.target.com/p/-/A-1012850572",
                 "max_price": 179.99
+              },
+              {
+                "id": "target-delta-bundle",
+                "store": "Target",
+                "name": "Delta Reign Booster Bundle",
+                "url": "https://www.target.com/p/-/A-1013166578",
+                "max_price": 31.99
+              },
+              {
+                "id": "bb-prismatic-etb",
+                "store": "Best Buy",
+                "name": "Prismatic Evolutions Elite Trainer Box",
+                "url": "https://www.bestbuy.com/product/buy-pokemon-trading-card-game-scarlet-violet-prismatic-evolutions-elite-trainer-box/JJG2TLCW3L",
+                "max_price": 59.99
+              },
+              {
+                "id": "wm-etb",
+                "store": "Walmart",
+                "name": "30th Celebration Elite Trainer Box",
+                "url": "https://www.walmart.com/ip/20640569221",
+                "max_price": 69.99
+              },
+              {
+                "id": "wm-bundle",
+                "store": "Walmart",
+                "name": "30th Celebration Booster Bundle",
+                "url": "https://www.walmart.com/ip/20638470762",
+                "max_price": 31.99
+              },
+              {
+                "id": "wm-bundle-2",
+                "store": "Walmart",
+                "name": "30th Anniversary Booster Bundle",
+                "url": "https://www.walmart.com/ip/20717271194",
+                "max_price": 31.99
+              },
+              {
+                "id": "wm-sylveon",
+                "store": "Walmart",
+                "name": "Sylveon Pokemon 30th Celebration Ex Box",
+                "url": "https://www.walmart.com/ip/20724308586",
+                "max_price": 29.99
+              },
+              {
+                "id": "gs-bundle",
+                "store": "GameStop",
+                "name": "30th Celebration Booster Bundle",
+                "url": "https://www.gamestop.com/toys-games/trading-cards/products/pokemon-trading-card-game-30th-celebration-booster-bundle/452105.html",
+                "max_price": 31.99
+              },
+              {
+                "id": "costco-30th",
+                "store": "Costco",
+                "name": "30th Celebration Elite Trainer Box and Booster Bundle",
+                "url": "https://www.costco.com/p/-/2007497",
+                "max_price": 159.99
+              },
+              {
+                "id": "sams-sea-sky",
+                "store": "Sam's Club",
+                "name": "Crown Zenith Sea & Sky Premium Collection",
+                "url": "https://www.samsclub.com/ip/pokemon-crown-zenith-sea-sky-premium-collection/13890663751",
+                "max_price": 69.99
+              },
+              {
+                "id": "sams-lucario",
+                "store": "Sam's Club",
+                "name": "Lucario Ex & Tyranitar Ex Premium Collection",
+                "url": "https://www.samsclub.com/ip/pokemon-lucario-ex-tyranitar-ex-premium-collection/17295401081",
+                "max_price": 69.99
+              },
+              {
+                "id": "pc-flowing-etb",
+                "store": "Pokemon Center",
+                "name": "Flowing Fists Pokemon Center Elite Trainer Box",
+                "url": "https://www.pokemoncenter.com/product/10-10739-112",
+                "max_price": 79.99
+              },
+              {
+                "id": "pc-flowing-display",
+                "store": "Pokemon Center",
+                "name": "Flowing Fists Booster Display Box",
+                "url": "https://www.pokemoncenter.com/product/10-10728-117",
+                "max_price": 199.99
+              },
+              {
+                "id": "pc-flowing-bundle",
+                "store": "Pokemon Center",
+                "name": "Flowing Fists Booster Bundle",
+                "url": "https://www.pokemoncenter.com/product/10-10740-108",
+                "max_price": 31.99
               }
-            ]
+            ],
+            "catalogs": [
+              {
+                "store": "Best Buy",
+                "url": "https://www.bestbuy.com/site/searchpage.jsp?browsedCategory=pcmcat1604992984556&qp=brandcharacter_facet%3DFranchise~Pok%C3%A9mon"
+              },
+              {
+                "store": "Target",
+                "url": "https://www.target.com/s/pokemon%2Bbooster"
+              },
+              {
+                "store": "Walmart",
+                "url": "https://www.walmart.com/browse/collectibles/pokemon-cards-30th-anniversary/5967908_9807313_4252400_8949057"
+              },
+              {
+                "store": "GameStop",
+                "url": "https://www.gamestop.com/toys-games?q=pokemon+cards&start=0&sz=20"
+              },
+              {
+                "store": "Costco",
+                "url": "https://www.costco.com/trading-cards.html?refinement=brands%3DPokemon"
+              },
+              {
+                "store": "Sam's Club",
+                "url": "https://www.samsclub.com/browse/pokemon/16860219?mid=2025_character_hubspokes_pokemon"
+              },
+              {
+                "store": "Pokemon Center",
+                "url": "https://www.pokemoncenter.com/"
+              }
+            ],
+            "max_discovered_per_store": 3
           }
           BREEZY_CONFIG
       - name: Check stock and post to Discord
@@ -520,17 +822,18 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
           DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
-          MODE: ${{ github.event_name == 'push' && 'test' || inputs.mode || 'scan' }}
+          MODE: ${{ github.event_name == 'push' && 'report' || inputs.mode || 'scan' }}
         shell: bash
         run: |
           case "$MODE" in
             test) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --test ;;
             dry-run) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --dry-run ;;
             scan) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json ;;
+            report) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --report ;;
             *) exit 2 ;;
           esac
       - name: Preserve alert state for next run
-        if: always() && (github.event_name == 'schedule' || inputs.mode == 'scan')
+        if: always() && (github.event_name == 'push' || github.event_name == 'schedule' || inputs.mode == 'scan')
         shell: bash
         run: |
           if [ -f .breezy-state.json ]; then
