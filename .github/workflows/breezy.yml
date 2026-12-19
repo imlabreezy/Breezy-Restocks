@@ -67,12 +67,13 @@ jobs:
               "Walmart": {"walmart", "walmart.com", "walmart inc."},
               "Pokemon Center": {"pokemon center", "pokémon center", "the pokémon company international"},
               "Costco": {"costco", "costco wholesale"},
-              "Sam's Club": {"sam's club", "sams club"}
+              "Sam's Club": {"sam's club", "sams club"},
+              "Rawmon": {"rawmon", "rawmon llc", "rawmon retail"}
           }
           HOSTS = {
               "Best Buy": "bestbuy.com", "Target": "target.com", "GameStop": "gamestop.com",
               "Walmart": "walmart.com", "Pokemon Center": "pokemoncenter.com",
-              "Costco": "costco.com", "Sam's Club": "samsclub.com"
+              "Costco": "costco.com", "Sam's Club": "samsclub.com", "Rawmon":"rawmon.org"
           }
           
           def valid_url(url, domain):
@@ -171,6 +172,7 @@ jobs:
               "Costco": r"/p/-/(?:[^?#]*/)?(\d+)(?:/|$)",
               "Sam's Club": r"/ip/(?:[^?#]*/)?(\d+)(?:/|$)",
               "Pokemon Center": r"/product/([A-Za-z0-9-]+)(?:/|$)",
+              "Rawmon": r"/products/([a-z0-9-]+)(?:/|$)",
           }
           def listing_id(store,url):
               if not valid_url(url,HOSTS[store]):
@@ -237,7 +239,7 @@ jobs:
                   slug=urllib.parse.unquote(path).replace("-"," ")
                   title=" ".join(label.split())
                   searchable=normalized(title+" "+slug)
-                  if not ("pokemon" in searchable or "pokmon" in searchable):
+                  if not ("pokemon" in searchable or "pokmon" in searchable or (store=="Rawmon" and urllib.parse.urlparse(url).path.startswith("/product-category/pokemon/"))):
                       continue
                   kind=sealed_kind(searchable)
                   if not kind:
@@ -287,7 +289,7 @@ jobs:
               "Best Buy": {"bbystatic.com","bestbuy.com"}, "Target":{"target.scene7.com","target.com"},
               "Walmart":{"walmartimages.com","walmart.com"}, "GameStop":{"gamestop.com","gamestop.ca"},
               "Costco":{"costco-static.com","costco.com"}, "Sam's Club":{"samsclub.com","walmartimages.com","samsclubimages.com"},
-              "Pokemon Center":{"pokemoncenter.com","pokemon.com"}
+              "Pokemon Center":{"pokemoncenter.com","pokemon.com"}, "Rawmon":{"rawmon.org"}
           }
           def photo_url(store,value):
               # Only trusted retailer or known retailer CDN hosts; never guess an image.
@@ -359,6 +361,84 @@ jobs:
               except Exception as e:
                   return UNKNOWN, None, f"Page check failed ({type(e).__name__})"
           
+          RAWMON_ADDRESS="15024 E Imperial Hwy, La Mirada, CA 90638"
+          class RawmonSummary(HTMLParser):
+              """Only read explicit stock, title and price from the product summary."""
+              VOID={"area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"}
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.stack=[]
+                  self.values={"title":[],"price":[],"stock":[],"text":[]}
+                  self.all_text=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs); classes=set(a.get("class","").split())
+                  active=any(x[1] for x in self.stack) or (tag=="div" and {"summary","entry-summary"}<=classes)
+                  field=None
+                  if active:
+                      if tag=="h1" and "product_title" in classes: field="title"
+                      elif tag=="p" and "price" in classes: field="price"
+                      elif tag=="p" and "stock" in classes: field="stock"
+                  if tag not in self.VOID: self.stack.append((tag,active,field))
+              def handle_endtag(self,tag):
+                  for i in range(len(self.stack)-1,-1,-1):
+                      if self.stack[i][0]==tag:
+                          del self.stack[i:];break
+              def handle_data(self,data):
+                  if any(x[0] in {"script","style"} for x in self.stack):return
+                  self.all_text.append(data)
+                  if any(x[1] for x in self.stack):
+                      self.values["text"].append(data)
+                      for _,_,field in self.stack:
+                          if field:self.values[field].append(data)
+          
+          def rawmon_parse(item,html):
+              parser=RawmonSummary();parser.feed(html)
+              v={k:" ".join(" ".join(parts).split()) for k,parts in parser.values.items()}
+              name=v["title"]
+              if not name or not sealed_kind(" "+name+" "):
+                  return (UNKNOWN,None,"Unverified local product identity"),None
+              if item.get("discovered"):
+                  if sealed_kind(name)!=item["kind"]:
+                      return (UNKNOWN,None,"Unverified local product kind"),None
+              elif normalized(item["name"])!=normalized(name):
+                  return (UNKNOWN,None,"Unverified local product identity"),None
+              # Explicit Pokémon category/description and local pickup statement on the product page.
+              summary=normalized(v["text"])
+              alltext=normalized(" ".join(parser.all_text))
+              if "pokemon" not in summary or "pickup orders can be collected at rawmon retail in la mirada" not in alltext:
+                  return (UNKNOWN,None,"Product or pickup evidence missing"),None
+              prices=re.findall(r"\$\s*([0-9]+(?:\.[0-9]{2})?)",v["price"])
+              price=get_price(prices[0]) if len(prices)==1 else None
+              if price is None:
+                  return (UNKNOWN,None,"Ambiguous local price"),None
+              stock=normalized(v["stock"])
+              if stock=="out of stock" or price>item["max_price"]:
+                  return (NO,price,"Local product unavailable or above cap"),[]
+              if not (stock=="in stock" or re.fullmatch(r"\d+ in stock",stock)):
+                  return (UNKNOWN,None,"No explicit local stock status"),None
+              item["name"]=name[:180]
+              # Use only the image attached to the matching product.
+              ld=LDParser();ld.feed(html)
+              for n in walk(ld.docs):
+                  if is_type(n,"Product") and normalized(n.get("name",""))==normalized(name):
+                      image=photo_url("Rawmon",n.get("image"))
+                      if image:item["image"]=image
+                      break
+              return (UNKNOWN,None,"Pickup only; shipping not verified"),[("rawmon-retail","Rawmon Retail",RAWMON_ADDRESS,None,price,0,False)]
+          
+          def rawmon_check(item):
+              try:
+                  if not may_fetch(item["url"]):
+                      return (UNKNOWN,None,"Page access not permitted or robots unavailable"),None
+                  html,final=request(item["url"])
+                  if not valid_url(final,HOSTS["Rawmon"]) or listing_id("Rawmon",final)!=listing_id("Rawmon",item["url"]):
+                      return (UNKNOWN,None,"Unexpected product redirect"),None
+                  return rawmon_parse(item,html)
+              except urllib.error.HTTPError as e:
+                  return (UNKNOWN,None,f"Retailer HTTP {e.code}, not bypassed"),None
+              except Exception as e:
+                  return (UNKNOWN,None,f"Page check failed ({type(e).__name__})"),None
+          
           def bb_json(path, key, params=None):
               q = {"apiKey": key, **(params or {})}
               raw, _ = request("https://api.bestbuy.com/v1/" + path + "?" + urllib.parse.urlencode(q))
@@ -428,9 +508,9 @@ jobs:
               ]
               if local:
                   _, name, address, miles, _ = local[:5]
-                  fields.append({"name":"Nearby store","value":f"{name}\n{address}\n{miles:.1f} miles from configured ZIP"})
+                  fields.append({"name":"Nearby store","value":f"{name}\n{address}"+(f"\n{miles:.1f} miles from configured ZIP" if miles is not None else "")})
                   if len(local)>5 and local[5] is not None:
-                      fields.append({"name":"Pickup estimate","value":f"At least {local[5]:g} hours after order; confirm at checkout"})
+                      fields.append({"name":"Pickup estimate","value":("Wait for the pickup-ready email" if item["store"]=="Rawmon" else f"At least {local[5]:g} hours after order; confirm at checkout")})
                   if len(local)>6 and local[6]:
                       fields.append({"name":"Stock warning","value":"Retailer reports low stock"})
               description = f"[Open exact product page]({item['url']})\nConfirm stock and price before driving or checking out."
@@ -569,6 +649,7 @@ jobs:
                       if price is None or price>cap: continue
                       address=str(row.get("store_address","")).strip()
                       if kind=="pickup" and not address: continue
+                      if store=="Rawmon" and (kind!="pickup" or normalized(address)!=normalized(RAWMON_ADDRESS)): continue
                       key=(known["id"] if known else "disc-"+normalized(store).replace(" ","-")+"-"+ident)+":online"
                       # Stable evidence-event key; repeated processing of the same evidence does not spam Discord.
                       event="feed:"+hashlib.sha256((store+"|"+ident+"|"+kind+"|"+address+"|"+checked.isoformat()).encode()).hexdigest()[:28]
@@ -577,7 +658,7 @@ jobs:
                       if kind=="pickup": item["pickup_address"]=address
                       label={"online":"Retailer web listing reported available for online order","preorder":"Retailer web listing reported preorder available","pickup":"Retailer web listing reported pickup at named store"}[kind]
                       if kind=="pickup":
-                          key="feed-pickup:"+hashlib.sha256((store+"|"+ident+"|"+normalized(address)).encode()).hexdigest()[:28]
+                          key=(key.rsplit(":",1)[0]+":pickup:rawmon-retail") if store=="Rawmon" else "feed-pickup:"+hashlib.sha256((store+"|"+ident+"|"+normalized(address)).encode()).hexdigest()[:28]
                       result.append((item,price,label,event,key))
                   except (TypeError,ValueError,KeyError,AttributeError):
                       continue
@@ -618,15 +699,19 @@ jobs:
               def scan_group(store,items):
                   catalog_status="Seed-only fast scan"
                   blocked=False
+                  timeouts=0
                   def scan_item(item):
-                      nonlocal blocked
+                      nonlocal blocked,timeouts
                       is_api=bool(key and item.get("sku") and store=="Best Buy")
                       if is_api:
                           online,local=bb_check(item,key,str(cfg["zip"]),float(cfg["radius_miles"]))
                       elif blocked:
-                          online,local=(UNKNOWN,None,"Retailer already denied access in this run"),None
+                          online,local=(UNKNOWN,None,"Retailer already denied access or timed out repeatedly in this run"),None
                       else:
-                          online,local=page_check(item),None
+                          online,local=rawmon_check(item) if store=="Rawmon" else (page_check(item),None)
+                          if "TimeoutError" in online[2]:
+                              timeouts+=1
+                              if timeouts>=2:blocked=True
                           if online[2] in ("Retailer HTTP 403, not bypassed","Retailer HTTP 412, not bypassed","Retailer HTTP 429, not bypassed"):
                               blocked=True
                       events.put(("item",store,(item,online,local,is_api)))
@@ -651,7 +736,7 @@ jobs:
                   return send(hook,payload(item,price,label,local,is_api,reminder))
               for store in groups:
                   report[store]={"counts":Counter(),"catalog":"Pending","reasons":Counter(),"discovered":0}
-              with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                   jobs=[pool.submit(scan_group,store,items) for store,items in groups.items()]
                   for job in jobs:
                       job.add_done_callback(lambda future: events.put(("done",None,future)))
@@ -688,8 +773,8 @@ jobs:
                               if pickup:
                                   current.add(pickup_key)
                               alert_key=pickup_key if pickup else loc_key
-                              local_label="IN-STORE PICKUP — retailer API lists pickup eligibility" if pickup else "IN-STORE STOCK — pickup not confirmed"
-                              if not transition(state,alert_key,YES,lambda:deliver(item,rec[4],local_label,rec,True,reminder=state.get(alert_key)==YES)):
+                              local_label=("IN-STORE PICKUP — retailer product page lists stock and pickup" if store=="Rawmon" else "IN-STORE PICKUP — retailer API lists pickup eligibility") if pickup else "IN-STORE STOCK — pickup not confirmed"
+                              if not transition(state,alert_key,YES,lambda:deliver(item,rec[4],local_label,rec,is_api,reminder=state.get(alert_key)==YES)):
                                   failures+=1
                               elif pickup:
                                   # Avoid sending the weaker shelf-stock alert on the same observation.
@@ -930,6 +1015,20 @@ jobs:
                 "name": "Flowing Fists Booster Bundle",
                 "url": "https://www.pokemoncenter.com/product/10-10740-108",
                 "max_price": 31.99
+              },
+              {
+                "id": "rawmon-chaos-pack",
+                "store": "Rawmon",
+                "name": "Chaos Rising Booster Pack",
+                "url": "https://rawmon.org/products/chaos-rising-booster-pack-405879d/",
+                "max_price": 7.99
+              },
+              {
+                "id": "rawmon-abyss-pack",
+                "store": "Rawmon",
+                "name": "Abyss Eye Booster Pack",
+                "url": "https://rawmon.org/products/abyss-eye-booster-pack-165193j/",
+                "max_price": 7.99
               }
             ],
             "catalogs": [
@@ -960,6 +1059,10 @@ jobs:
               {
                 "store": "Pokemon Center",
                 "url": "https://www.pokemoncenter.com/"
+              },
+              {
+                "store": "Rawmon",
+                "url": "https://rawmon.org/product-category/pokemon/"
               }
             ],
             "max_discovered_per_store": 3
