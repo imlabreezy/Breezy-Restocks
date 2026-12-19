@@ -1,0 +1,544 @@
+# Breezy Restocks — copy this entire file to .github/workflows/breezy.yml
+# PUBLIC repository: standard GitHub Actions runner usage is free.
+# For private repositories, consider changing the cron to '22 * * * *' to conserve minutes.
+name: Breezy Pokemon Restocks
+on:
+  push:
+    paths:
+      - '.github/workflows/breezy.yml'
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to do
+        type: choice
+        default: test
+        options:
+          - test
+          - scan
+          - dry-run
+permissions:
+  contents: write
+concurrency:
+  group: breezy-restocks
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare scanner and watchlist
+        shell: bash
+        run: |
+          cat > /tmp/breezy_bot.py <<'BREEZY_PYTHON'
+          """Breezy Restocks: read-only retail monitoring, Discord webhook notifications."""
+          import argparse
+          import concurrent.futures
+          import datetime as dt
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import urllib.robotparser
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          UA = "BreezyRestocks/1.0 (personal product availability monitor)"
+          UNKNOWN = "unknown"
+          NO = "unavailable"
+          YES = "available"
+          SELLERS = {
+              "Best Buy": {"best buy", "best buy co inc", "best buy co. inc.", "bestbuy"},
+              "Target": {"target", "target corporation", "target store"},
+              "GameStop": {"gamestop", "gamestop inc", "gamestop inc."},
+              "Walmart": {"walmart", "walmart.com", "walmart inc."},
+              "Pokemon Center": {"pokemon center", "pokémon center", "the pokémon company international"},
+              "Costco": {"costco", "costco wholesale"},
+              "Sam's Club": {"sam's club", "sams club"}
+          }
+          HOSTS = {
+              "Best Buy": "bestbuy.com", "Target": "target.com", "GameStop": "gamestop.com",
+              "Walmart": "walmart.com", "Pokemon Center": "pokemoncenter.com",
+              "Costco": "costco.com", "Sam's Club": "samsclub.com"
+          }
+
+          def valid_url(url, domain):
+              parsed = urllib.parse.urlparse(url)
+              hostname = parsed.hostname or ""
+              return parsed.scheme == "https" and (hostname == domain or hostname.endswith("." + domain)) and not parsed.username and not parsed.password
+
+          def request(url, *, payload=None, timeout=12, max_bytes=6_000_000):
+              headers = {"User-Agent": UA, "Accept": "application/json,text/html,text/plain"}
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=None if payload is None else json.dumps(payload).encode(), headers=headers)
+              with urllib.request.urlopen(req, timeout=timeout) as res:
+                  body = res.read(max_bytes + 1)
+                  if len(body) > max_bytes:
+                      raise ValueError("response too large")
+                  return body.decode("utf-8", errors="replace"), res.geturl()
+
+          def may_fetch(url):
+              parsed = urllib.parse.urlparse(url)
+              robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+              try:
+                  body, _ = request(robots_url, timeout=8, max_bytes=300_000)
+              except urllib.error.HTTPError as e:
+                  return e.code == 404
+              except Exception:
+                  return False
+              rp = urllib.robotparser.RobotFileParser()
+              rp.parse(body.splitlines())
+              if rp.crawl_delay(UA) is not None:
+                  return False  # no scan if a delay is required; do not bypass it
+              return rp.can_fetch(UA, url)
+
+          class LDParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.active = False
+                  self.parts = []
+                  self.docs = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == "script" and dict(attrs).get("type", "").lower().strip() == "application/ld+json":
+                      self.active = True
+                      self.parts = []
+              def handle_data(self, data):
+                  if self.active:
+                      self.parts.append(data)
+              def handle_endtag(self, tag):
+                  if tag == "script" and self.active:
+                      self.active = False
+                      try:
+                          self.docs.append(json.loads("".join(self.parts)))
+                      except (ValueError, TypeError):
+                          pass
+
+          def walk(obj):
+              if isinstance(obj, dict):
+                  yield obj
+                  for value in obj.values():
+                      yield from walk(value)
+              elif isinstance(obj, list):
+                  for value in obj:
+                      yield from walk(value)
+
+          def is_type(obj, name):
+              types = obj.get("@type", [])
+              if isinstance(types, str):
+                  types = [types]
+              return isinstance(types, list) and any(str(t).rsplit("/", 1)[-1] == name for t in types)
+
+          def normalized(s):
+              return re.sub(r"[^a-z0-9 ]", "", str(s).casefold().replace("é", "e")).strip()
+
+          def product_matches(item, p):
+              title = normalized(p.get("name", ""))
+              wanted = normalized(item["name"])
+              return bool(wanted) and wanted in title
+
+          def get_price(value):
+              try:
+                  n = float(value)
+                  return n if 0 < n < 100000 else None
+              except (ValueError, TypeError):
+                  return None
+
+          def offer_seller(offer):
+              seller = offer.get("seller")
+              if isinstance(seller, dict):
+                  return str(seller.get("name", "")).strip().casefold()
+              return str(seller or "").strip().casefold()
+
+          def parse_page(item, html):
+              """Only accept product-scoped single offers with explicit seller, price and availability."""
+              parser = LDParser()
+              parser.feed(html)
+              matches = [n for n in walk(parser.docs) if is_type(n, "Product") and product_matches(item, n)]
+              available, unavailable = [], []
+              for p in matches:
+                  offers = p.get("offers", [])
+                  if isinstance(offers, dict):
+                      offers = [offers]
+                  for o in offers if isinstance(offers, list) else []:
+                      if not isinstance(o, dict) or is_type(o, "AggregateOffer"):
+                          continue
+                      if offer_seller(o) not in SELLERS[item["store"]]:
+                          continue
+                      if str(o.get("priceCurrency", "")).upper() != "USD":
+                          continue
+                      price = get_price(o.get("price"))
+                      if price is None:
+                          continue
+                      stock = str(o.get("availability", "")).rsplit("/",1)[-1].rsplit("#",1)[-1]
+                      if stock in ("InStock", "OnlineOnly", "LimitedAvailability", "PreOrder") and price <= item["max_price"]:
+                          available.append((price, "Preorder listed online" if stock == "PreOrder" else "Available on product page"))
+                      elif stock in ("OutOfStock", "SoldOut", "Discontinued") or price > item["max_price"]:
+                          unavailable.append(price)
+              # Conflicting first-party offers could reflect different variants/fulfillment.
+              if available and unavailable:
+                  return UNKNOWN, None, "Conflicting offers"
+              if available:
+                  price, label = min(available)
+                  return YES, price, label
+              if unavailable:
+                  return NO, min(unavailable), "Out of stock or above price cap"
+              return UNKNOWN, None, "No trusted product-scoped offer"
+
+          def page_check(item):
+              try:
+                  if not may_fetch(item["url"]):
+                      return UNKNOWN, None, "Page access not permitted or robots unavailable"
+                  html, final_url = request(item["url"])
+                  if not valid_url(final_url, HOSTS[item["store"]]):
+                      return UNKNOWN, None, "Unexpected redirect"
+                  # A page stating store-only is not local inventory confirmation.
+                  if re.search(r'\b(?:in store only|exclusively in stores)\b', html, re.I):
+                      return UNKNOWN, None, "Store-only language; local stock unverified"
+                  return parse_page(item, html)
+              except Exception as e:
+                  return UNKNOWN, None, f"Page check failed ({type(e).__name__})"
+
+          def bb_json(path, key, params=None):
+              q = {"apiKey": key, **(params or {})}
+              raw, _ = request("https://api.bestbuy.com/v1/" + path + "?" + urllib.parse.urlencode(q))
+              return json.loads(raw)
+
+          def bb_check(item, key, zipcode, radius):
+              """Optional official API; local availability must come from a SKU-level store response."""
+              online = (UNKNOWN, None, "API unavailable")
+              local = None
+              try:
+                  sku = int(item["sku"])
+                  data = bb_json(f"products(sku={sku})", key, {"format":"json","show":"sku,name,salePrice,onlineAvailability"})
+                  products = data.get("products")
+                  if not isinstance(products, list) or len(products) != 1 or int(products[0].get("sku", -1)) != sku:
+                      return online, local
+                  product = products[0]
+                  price = get_price(product.get("salePrice"))
+                  if not product_matches(item, product) or price is None:
+                      return online, local
+                  if price > item["max_price"]:
+                      return (NO, price, "Above price cap"), []
+                  if product.get("onlineAvailability") is True:
+                      online = (YES, price, "Best Buy API: online availability")
+                  elif product.get("onlineAvailability") is False:
+                      online = (NO, price, "Best Buy API: online unavailable")
+                  try:
+                      response = bb_json(f"products/{sku}/stores.json", key, {"postalCode":zipcode})
+                      stores = response.get("stores")
+                      if isinstance(stores, list):
+                          records = []
+                          for s in stores:
+                              if not isinstance(s, dict):
+                                  raise ValueError("bad store record")
+                              distance = float(s["distance"])
+                              if not 0 <= distance <= radius:
+                                  continue
+                              ident = str(s.get("storeId") or s.get("storeID") or "").strip()
+                              name = str(s.get("name") or s.get("longName") or "").strip()
+                              address = ", ".join(str(s.get(k, "")).strip() for k in ("address","city","region","postalCode") if s.get(k))
+                              if not ident or not name or not address:
+                                  raise ValueError("store identity unavailable")
+                              records.append((ident, name, address, distance, price))
+                          local = records
+                  except Exception:
+                      local = None  # API changed/failed; do not mark stores out of stock
+                  return online, local
+              except Exception:
+                  return online, local
+
+          def webhook_url():
+              url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+              if not valid_url(url, "discord.com") or not re.fullmatch(r"/api(?:/v\d+)?/webhooks/\d+/[\w.-]+", urllib.parse.urlparse(url).path):
+                  raise ValueError("Set a valid Discord webhook URL in DISCORD_WEBHOOK_URL.")
+              return url
+
+          def payload(item, price, label, local=None, is_api=False):
+              fields = [
+                  {"name":"Store","value":item["store"],"inline":True},
+                  {"name":"Price","value":f"${price:,.2f}","inline":True},
+                  {"name":"Availability","value":label,"inline":False}
+              ]
+              if local:
+                  _, name, address, miles, _ = local
+                  fields.append({"name":"Nearby store","value":f"{name}\n{address}\n{miles:.1f} miles from configured ZIP"})
+              description = f"[Open exact product page]({item['url']})\nConfirm stock and price before driving or checking out."
+              embed = {
+                  "title":item["name"], "url":item["url"], "description":description,
+                  "color":0x22C55E, "fields":fields,
+                  "timestamp":dt.datetime.now(dt.timezone.utc).isoformat(),
+                  "footer":{"text":"Breezy Restocks · public listing; not a reservation"}
+              }
+              if is_api:
+                  embed["footer"] = {"text":"Breezy Restocks · Best Buy Developer API", "icon_url":"https://developer.bestbuy.com/images/bestbuy-logo.png"}
+              message = {"username":"Breezy Restocks", "embeds":[embed], "allowed_mentions":{"parse":[]}}
+              role = os.environ.get("DISCORD_ROLE_ID","").strip()
+              if re.fullmatch(r"\d{17,22}",role):
+                  message["content"] = f"<@&{role}>"
+                  message["allowed_mentions"]["roles"] = [role]
+              return message
+
+          def send(url, message):
+              # Discord returns HTTP 204; if rate-limited retry once, without printing secrets.
+              for attempt in range(2):
+                  try:
+                      request(url, payload=message, max_bytes=100_000)
+                      return True
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429 and attempt == 0:
+                          try:
+                              delay = float(json.loads(e.read().decode()).get("retry_after", 1))
+                          except Exception:
+                              delay = 1
+                          if delay > 20:
+                              break
+                          time.sleep(max(delay, 0.5))
+                          continue
+                      print(f"Discord delivery failed: HTTP {e.code}")
+                      return False
+                  except Exception as e:
+                      print(f"Discord delivery failed: {type(e).__name__}")
+                      return False
+              return False
+
+          def transition(state, key, status, deliver):
+              """Unknown never clears last known availability. Record success only after delivery."""
+              if status == UNKNOWN:
+                  return True
+              if status == NO:
+                  if state.get(key) == YES:
+                      state[key] = NO
+                  return True
+              if state.get(key) != YES:
+                  if not deliver():
+                      return False
+                  state[key] = YES
+              return True
+
+          def load_state(path):
+              if not path.exists():
+                  return {}
+              data = json.loads(path.read_text())
+              if not isinstance(data, dict) or any(v not in (YES,NO) for v in data.values()):
+                  raise ValueError("State file is invalid; refusing potentially duplicate alerts")
+              return data
+
+          def persist_state(path, state):
+              if load_state(path) != state:
+                  temp = path.with_suffix(".tmp")
+                  temp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+                  temp.replace(path)
+
+          def validate(cfg):
+              if not re.fullmatch(r"\d{5}",str(cfg["zip"])) or not 0 < float(cfg["radius_miles"]) <= 100:
+                  raise ValueError("Invalid ZIP or radius")
+              ids = set()
+              for item in cfg["products"]:
+                  if item["id"] in ids or ":" in item["id"]:
+                      raise ValueError("Duplicate or invalid product id")
+                  ids.add(item["id"])
+                  if item["store"] not in HOSTS or not valid_url(item["url"], HOSTS[item["store"]]) or get_price(item["max_price"]) is None:
+                      raise ValueError("Invalid product URL or price cap")
+                  if "sku" in item and (item["store"] != "Best Buy" or not str(item["sku"]).isdigit()):
+                      raise ValueError("Invalid Best Buy SKU")
+
+          def run(args):
+              cfg = json.loads(Path(args.config).read_text())
+              validate(cfg)
+              hook = None if args.dry_run else webhook_url()
+              if args.test:
+                  if args.dry_run:
+                      raise ValueError("--test cannot be combined with --dry-run")
+                  return 0 if send(hook,{"username":"Breezy Restocks","content":"✅ Breezy Restocks is connected! This is a test, not a real stock alert.","allowed_mentions":{"parse":[]}}) else 1
+              path = Path(args.state)
+              state = load_state(path)
+              key = os.environ.get("BESTBUY_API_KEY","").strip()
+              # One worker per retailer to avoid concurrent polling of the same public site.
+              groups = {}
+              for item in cfg["products"]:
+                  groups.setdefault(item["store"], []).append(item)
+              def scan_group(items):
+                  results = []
+                  for item in items:
+                      is_api = bool(key and item.get("sku") and item["store"] == "Best Buy")
+                      if is_api:
+                          online, local = bb_check(item, key, str(cfg["zip"]), float(cfg["radius_miles"]))
+                      else:
+                          online, local = page_check(item), None
+                      results.append((item, online, local, is_api))
+                      time.sleep(0.5)
+                  return results
+              failures = 0
+              known = 0
+              def deliver(item, price, label, local=None, is_api=False):
+                  if args.dry_run:
+                      print(f"  Would notify: {item['name']} at ${price:.2f} — {label}")
+                      return True
+                  return send(hook, payload(item,price,label,local,is_api))
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  jobs = [pool.submit(scan_group, items) for items in groups.values()]
+                  for job in concurrent.futures.as_completed(jobs):
+                      for item, online, local, is_api in job.result():
+                          status, price, label = online
+                          print(f"{item['store']} | {item['name']} | {status} | {label}")
+                          known += int(status != UNKNOWN or local is not None)
+                          base = item["id"] + ":"
+                          if not transition(state,base+"online",status,lambda: deliver(item,price,label,is_api=is_api)):
+                              failures += 1
+                          if local is not None:
+                              current = {base+"store:"+s[0] for s in local}
+                              for k in list(state):
+                                  if k.startswith(base+"store:") and k not in current:
+                                      transition(state,k,NO,lambda: True)
+                              for s in local:
+                                  if not transition(state,base+"store:"+s[0],YES,lambda: deliver(item,s[4],"Best Buy API: listed nearby",s,True)):
+                                      failures += 1
+                          if not args.dry_run:
+                              persist_state(path,state)
+              if not known:
+                  print("WARNING: zero trusted availability results. Check retailer/API access; no availability was inferred.")
+              print(f"Completed: {known}/{len(cfg['products'])} trusted checks; {failures} delivery failures.")
+              return 1 if failures or not known else 0
+
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--config",default="watchlist.json")
+              parser.add_argument("--state",default=".breezy-state.json")
+              parser.add_argument("--test",action="store_true",help="Send a clearly labeled Discord connection test")
+              parser.add_argument("--dry-run",action="store_true",help="Scan without sending alerts or writing state")
+              args = parser.parse_args()
+              try:
+                  raise SystemExit(run(args))
+              except Exception as e:
+                  print(f"Bot stopped: {type(e).__name__}. Check setup and configuration. No secrets are printed.")
+                  raise SystemExit(2)
+          BREEZY_PYTHON
+          cat > /tmp/breezy_watchlist.json <<'BREEZY_CONFIG'
+          {
+            "zip": "90220",
+            "radius_miles": 15,
+            "products": [
+              {
+                "id": "bb-etb",
+                "store": "Best Buy",
+                "name": "30th Celebration Elite Trainer Box",
+                "url": "https://www.bestbuy.com/product/pokemon-30th-celebration-elite-trainer-box/6685559",
+                "max_price": 49.99,
+                "sku": 6685559
+              },
+              {
+                "id": "bb-bundle",
+                "store": "Best Buy",
+                "name": "30th Celebration Booster Bundle",
+                "url": "https://www.bestbuy.com/product/pokemon-trading-card-game-30th-celebration-booster-bundle/6685573",
+                "max_price": 26.94,
+                "sku": 6685573
+              },
+              {
+                "id": "bb-upc",
+                "store": "Best Buy",
+                "name": "30th Celebration Ultra-Premium Collection",
+                "url": "https://www.bestbuy.com/product/pokemon-trading-card-game-30th-celebration-ultra-premium-collection-day-or-night/6685563",
+                "max_price": 179.99,
+                "sku": 6685563
+              },
+              {
+                "id": "target-etb",
+                "store": "Target",
+                "name": "30th Celebration Elite Trainer Box",
+                "url": "https://www.target.com/p/-/A-1010892076",
+                "max_price": 69.99
+              },
+              {
+                "id": "target-sylveon",
+                "store": "Target",
+                "name": "30th Celebration Sylveon ex Box",
+                "url": "https://www.target.com/p/-/A-1010892068",
+                "max_price": 29.99
+              },
+              {
+                "id": "target-knockout",
+                "store": "Target",
+                "name": "30th Celebration Knock Out Collection",
+                "url": "https://www.target.com/p/-/A-1010892070",
+                "max_price": 11.99
+              },
+              {
+                "id": "target-minitin",
+                "store": "Target",
+                "name": "30th Celebration Mini Tin",
+                "url": "https://www.target.com/p/-/A-1012422107",
+                "max_price": 12.99
+              },
+              {
+                "id": "gamestop-etb",
+                "store": "GameStop",
+                "name": "30th Celebration Elite Trainer Box",
+                "url": "https://www.gamestop.com/toys-games/trading-cards/products/pokemon-trading-card-game-30th-celebration-elite-trainer-box/20036324.html",
+                "max_price": 69.99
+              },
+              {
+                "id": "bb-mini",
+                "store": "Best Buy",
+                "name": "30th Celebration Mini Tin",
+                "url": "https://www.bestbuy.com/product/-/6685572",
+                "max_price": 9.99,
+                "sku": 6685572
+              },
+              {
+                "id": "target-bundle",
+                "store": "Target",
+                "name": "30th Celebration Booster Bundle",
+                "url": "https://www.target.com/p/-/A-1011407490",
+                "max_price": 31.99
+              },
+              {
+                "id": "target-greninja",
+                "store": "Target",
+                "name": "30th Celebration Greninja ex Box",
+                "url": "https://www.target.com/p/-/A-1010892065",
+                "max_price": 29.99
+              },
+              {
+                "id": "target-upc-night",
+                "store": "Target",
+                "name": "30th Celebration Ultra-Premium Collection",
+                "url": "https://www.target.com/p/-/A-1012850572",
+                "max_price": 179.99
+              }
+            ]
+          }
+          BREEZY_CONFIG
+      - name: Check stock and post to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
+          DISCORD_ROLE_ID: ${{ vars.DISCORD_ROLE_ID }}
+          MODE: ${{ github.event_name == 'push' && 'test' || inputs.mode || 'scan' }}
+        shell: bash
+        run: |
+          case "$MODE" in
+            test) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --test ;;
+            dry-run) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json --dry-run ;;
+            scan) python3 /tmp/breezy_bot.py --config /tmp/breezy_watchlist.json ;;
+            *) exit 2 ;;
+          esac
+      - name: Preserve alert state for next run
+        if: always() && (github.event_name == 'schedule' || inputs.mode == 'scan')
+        shell: bash
+        run: |
+          if [ -f .breezy-state.json ]; then
+            git config user.name "Breezy Restocks"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .breezy-state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update restock alert state [skip ci]"
+              git push
+            fi
+          fi
